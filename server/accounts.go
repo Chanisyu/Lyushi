@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -333,7 +334,8 @@ func (s *Service) accountIdentity(u User, device, label string) (map[string]any,
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"userId": u.ID, "username": u.Username, "displayName": u.DisplayName, "serverId": store.id, "deviceId": device, "deviceLabel": label, "protocol": 4}, nil
+	// 握手响应与服务健康检查共用协议版本，避免客户端收到过期的能力声明。
+	return map[string]any{"userId": u.ID, "username": u.Username, "displayName": u.DisplayName, "serverId": store.id, "deviceId": device, "deviceLabel": label, "protocol": json.Number(syncProtocol)}, nil
 }
 
 // 维护命令与网页使用相同的目录方法，错误仅返回上下文而不回显密码或密钥。

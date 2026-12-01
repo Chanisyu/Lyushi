@@ -89,6 +89,14 @@ func TestAccountSyncIsolationAndRevocation(t *testing.T) {
 	var xa, xb map[string]any
 	json.Unmarshal(ia.Body.Bytes(), &xa)
 	json.Unmarshal(ib.Body.Bytes(), &xb)
+	var health map[string]any
+	if err := json.Unmarshal(deviceRequest(s, "", "GET", "/health", nil).Body.Bytes(), &health); err != nil {
+		t.Fatal(err)
+	}
+	// 身份校验与健康检查必须以同一种数字格式声明当前协议。
+	if health["protocol"] == nil || xa["protocol"] != health["protocol"] || xb["protocol"] != health["protocol"] {
+		t.Fatal("device identity and service health report different protocols")
+	}
 	if xa["userId"] == xb["userId"] || xa["serverId"] == xb["serverId"] {
 		t.Fatal("shared account identity")
 	}
