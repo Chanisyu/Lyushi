@@ -1,0 +1,59 @@
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    name: Go server and web syntax
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      # 固定上游发行提交。拉取请求检查使用只读权限及无凭证的工作区。
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Test the Go service
+        working-directory: server
+        run: |
+          go version
+          go mod verify
+          go vet ./...
+          go test -count=1 ./...
+      - name: Check web JavaScript syntax
+        run: node --check server/web/app.js
+
+  desktop:
+    name: Ubuntu 26.04 desktop
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++ qt6-base-dev qt6-base-dev-tools \
+            libqt6sql6-sqlite qt6-qpa-plugins libsecret-tools
+      - name: Build the desktop client
+        run: |
+          cmake -S apps/desktop -B build/desktop-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/desktop-linux --parallel 2
+      - name: Run isolated desktop self-tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          # 每项自检使用新目录。命令行入口将 Qt 设置和业务数据隔离到该目录。
+          for mode in --self-test --ui-lock-test --active-editor-test --water-self-test; do
+            ./build/desktop-linux/lyushi "$mode" "$(mktemp -d)"
+          done

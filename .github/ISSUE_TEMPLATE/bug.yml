@@ -1,0 +1,32 @@
+name: 缺陷报告 / Bug report
+description: 描述可复现的异常行为 / Report reproducible unexpected behavior
+body:
+  - type: markdown
+    attributes:
+      value: |
+        安全问题请通过 [安全策略](https://github.com/Chanisyu/Lyushi/blob/master/SECURITY.md) 中的私下渠道报告。
+        请对日志、截图和样本数据脱敏。Remove credentials and personal data before sharing.
+  - type: input
+    id: environment
+    attributes:
+      label: 版本与环境 / Versions and environment
+      description: 客户端版本、操作系统版本、单机或同步模式。若使用同步，请注明服务端版本。
+      placeholder: 1.0.0, Android 17, self-hosted sync, server 1.0.0
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 实际与预期结果 / Actual and expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 脱敏日志或截图 / Redacted logs or screenshots

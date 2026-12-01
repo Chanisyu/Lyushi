@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 安全问题 / Security reports
+    url: https://github.com/Chanisyu/Lyushi/blob/master/SECURITY.md
+    about: 请通过安全策略提供的私下渠道报告。Use the private reporting channel described in the security policy.
