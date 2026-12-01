@@ -41,6 +41,10 @@ Changing a key within the same user preserves that user's local data. Different 
 
 Device keys use Windows DPAPI, Android Keystore or Linux Secret Service. Ubuntu requires `libsecret-tools` and an unlocked keyring. Appearance remains local.
 
+Version 2.0.0 lets you start tracking immediately while the client downloads server changes. Pending actions upload automatically if there is no conflict. If there is a conflict, keep the actions and review them in the web console, or discard the unsent actions listed in the prompt. If synchronization fails, you can continue recording offline. The next connection checks pending actions before uploading them.
+
+Select a primary tag or a subtag in the task picker. Open **管理标签** (Manage tags) while idle to change the order within a group. Long-press then drag on Android, or drag on the desktop. The order synchronizes across devices. Older tags remain primary tags.
+
 ## Web console
 
 The console is served at `https://time.example.com/lyushi/`. Static HTML, CSS and JavaScript are embedded in the same Go executable; no additional frontend process or CDN is required.
@@ -51,7 +55,7 @@ The console is served at `https://time.example.com/lyushi/`. Static HTML, CSS an
 | Manage ledgers, tasks, tags and distraction intervals | Any selected user | Own account |
 | Create, rotate and revoke device keys | Any selected user | Own devices |
 | JSON import/export and CSV export | Per selected user | Own account |
-| View conflict archives | Per selected user | Own account |
+| Resolve sync conflicts and view archives | Per selected user | Own account |
 | View administrative audit logs | Yes | No |
 | Change own password and display name | Yes | Yes |
 
@@ -61,7 +65,7 @@ Initial passwords must be changed at first login. Passwords require at least 12 
 
 Each account allows ten active devices. Device keys are displayed once, and rotation immediately invalidates the old key. Disabling an account preserves data while revoking devices and sessions; enabling it does not restore old keys. Permanent deletion requires username confirmation and removes the user's business databases, history and devices. Existing offline copies and backups are not remotely erased.
 
-The web console manages completed entries and displays active tasks read-only. Start, distraction, resumption and stop operations remain in the native clients. Active entries and ledgers containing active entries cannot be deleted. Import/export requires no active tasks. Stale edits are rejected; conflicting versions are retained.
+The web console manages completed entries and displays active tasks. Routine timer controls are in the native clients. The conflict review page can archive a competing active timer without changing its original snapshot. Import and export require no active tasks. The service rejects stale edits and retains concurrent versions for review.
 
 Audit metadata is retained for 180 days without plaintext passwords or device keys. See [Account management guide](account-management.md), maintained in Chinese.
 
@@ -71,12 +75,12 @@ Use the Linux amd64 server package with systemd and Caddy. The Go process serves
 
 ### Compatibility
 
-| Interface | 1.0.0 compatibility |
+| Interface | 2.0.0 compatibility |
 | --- | --- |
 | Clients | Android 8.0 or later, Windows 11 x64 and Ubuntu 26.04 LTS amd64. Android 17 was used for release testing |
-| Time ledger sync | Protocol 4. The server reports minimum client 0.6.0. Version 0.4.0 uses protocol 2 |
-| Water sync | Protocol 1. Requires a 0.8.0 or later client and a server reporting `waterProtocol=1` |
-| Time ledger backup | JSON format 3 on export, formats 1–3 on import. Native limit 32 MiB, web limit 8 MiB including the request wrapper |
+| Time ledger sync | Protocol 5. The server requires client 2.0.0. Version 1.0.0 uses protocol 4 |
+| Water sync | Independent protocol 1. Clients connecting to the 2.0.0 server still need to pass the current account handshake |
+| Time ledger backup | JSON format 4 on export, formats 1–4 on import. Native limit 32 MiB, web limit 8 MiB including the request wrapper |
 | Water backup | Separate JSON import up to 32 MiB on native clients. Use the complete server ZIP for server recovery |
 
 ### Install the server
@@ -100,7 +104,7 @@ curl --fail http://127.0.0.1:8093/health
 
 The password file must not already exist and is created with mode 0600. Read it through a trusted terminal, change the password on first login, and remove the handoff file when appropriate. Never distribute credentials in source packages or issue reports.
 
-Merge the included [Caddy example](../deploy/Caddyfile.example) into your site configuration and replace the example domain. With the default Caddy path, run `sudo caddy validate --config /etc/caddy/Caddyfile` and then `sudo systemctl reload caddy`. The browser uses `/lyushi/` and native clients use `/lyushi-api`. Local `/health` and public `/lyushi-api/health` should report `protocol=4`, `minimumClient=0.6.0` and `waterProtocol=1`.
+Merge the included [Caddy example](../deploy/Caddyfile.example) into your site configuration and replace the example domain. With the default Caddy path, run `sudo caddy validate --config /etc/caddy/Caddyfile` and then `sudo systemctl reload caddy`. The browser uses `/lyushi/` and native clients use `/lyushi-api`. Local `/health` and public `/lyushi-api/health` should report `protocol=5`, `minimumClient=2.0.0` and `waterProtocol=1`.
 
 Administrator password reset:
 
@@ -115,9 +119,9 @@ When migrating from protocol 3, update the server and all clients together. `dep
 
 For older protocol 1 or 2 deployments, export JSON in the old client and verify imports in the intended accounts on a new deployment. The existing migration script targets protocol 3.
 
-For an existing protocol 4 deployment using the default paths, extract the server ZIP and run `sudo bash ./upgrade-server.sh "$PWD"` from the directory containing `lyushi-server`. Allow downtime for the backup and replacement. The script verifies account ownership, devices and history after restart. Review the fixed paths before upgrading a custom deployment. Check the console, client sync and health endpoint after the upgrade.
+For an existing protocol 4 deployment using the default paths, extract the server ZIP and run `sudo bash ./upgrade-server.sh "$PWD"` from the directory containing `lyushi-server`. Upgrade every client that uses sync to 2.0.0. Accounts, device keys and server addresses are retained. Allow downtime for the backup and replacement. The script verifies account ownership, devices and history after restart. Review the fixed paths before upgrading a custom deployment. Check the console, client sync and health endpoint after the upgrade.
 
-User JSON backups use format 3 and remain compatible with imports from formats 1 and 2. Merge imports retain conflicting content and do not restart archived timers or automatically revive deleted entries. Native import limits are 32 MiB; the web limit is 8 MiB. CSV contains one row per interval, including a shared task ID, interval index and type; filter by “专注” for effective time.
+User JSON backups use format 4 and accept formats 1 through 3 on import. Merge imports preserve conflicting content while leaving archived timers and deletions in history. Native import limits are 32 MiB and the web limit is 8 MiB. CSV contains one row per interval, including a shared task ID, interval index, type and subtag. Filter by “专注” for effective time.
 
 Complete server backup:
 

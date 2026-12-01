@@ -8,20 +8,22 @@
 
 ## 下载与安装
 
-当前正式版为 **1.0.0**。从发布页的 **Assets** 下载与你的设备对应的文件。
+当前正式版为 **2.0.0**。从发布页的 **Assets** 下载与你的设备对应的文件。
 
 | 平台 | 安装包 | 安装方式 |
 | --- | --- | --- |
-| Android 8.0 及以上 | [Android APK](https://github.com/Chanisyu/Lyushi/releases/download/v1.0.0/lyushi-android-1.0.0.apk) | 打开 APK 安装 |
-| Windows 11 x64 | [Windows ZIP](https://github.com/Chanisyu/Lyushi/releases/download/v1.0.0/lyushi-windows-1.0.0-x64.zip) | 完整解压，运行 `Lyushi-1.0.0/lyushi.exe` |
-| Ubuntu 26.04 LTS amd64 | [Ubuntu DEB](https://github.com/Chanisyu/Lyushi/releases/download/v1.0.0/lyushi_1.0.0_amd64.deb) | 执行 `sudo apt install ./lyushi_1.0.0_amd64.deb` |
-| Linux amd64 服务端 | [服务端 ZIP](https://github.com/Chanisyu/Lyushi/releases/download/v1.0.0/lyushi-server-1.0.0-linux-amd64.zip) | 需要跨设备同步时按[部署指南](docs/deployment.md)安装 |
+| Android 8.0 及以上 | [Android APK](https://github.com/Chanisyu/Lyushi/releases/download/v2.0.0/lyushi-android-2.0.0.apk) | 打开 APK 安装 |
+| Windows 11 x64 | [Windows ZIP](https://github.com/Chanisyu/Lyushi/releases/download/v2.0.0/lyushi-windows-2.0.0-x64.zip) | 完整解压，运行 `Lyushi-2.0.0/lyushi.exe` |
+| Ubuntu 26.04 LTS amd64 | [Ubuntu DEB](https://github.com/Chanisyu/Lyushi/releases/download/v2.0.0/lyushi_2.0.0_amd64.deb) | 执行 `sudo apt install ./lyushi_2.0.0_amd64.deb` |
+| Linux amd64 服务端 | [服务端 ZIP](https://github.com/Chanisyu/Lyushi/releases/download/v2.0.0/lyushi-server-2.0.0-linux-amd64.zip) | 需要跨设备同步时按[部署指南](docs/deployment.md)安装 |
 
-Android 8.0 是安装下限，1.0.0 的 Android 环境验证使用 Android 17。安装前可核对 [SHA256SUMS.txt](https://github.com/Chanisyu/Lyushi/releases/download/v1.0.0/SHA256SUMS.txt)。从调试签名的 Android 预览版升级前，请阅读[迁移步骤](docs/usage.md#从-android-预览版迁移)。
+Android 8.0 是安装下限，2.0.0 的 Android 环境验证使用 Android 17。安装前可核对 [SHA256SUMS.txt](https://github.com/Chanisyu/Lyushi/releases/download/v2.0.0/SHA256SUMS.txt)。从调试签名的 Android 预览版升级前，请阅读[迁移步骤](docs/usage.md#从-android-预览版迁移)。
+
+从 1.0.0 升级时，使用同步的设备和服务端需配套升级。原服务器数据、账户和设备密钥可沿用。[2.0.0 升级说明](docs/releases/2.0.0.md#升级备份与回退)
 
 ## 开始记录
 
-1. 新建或选择账本，填写事项，按需选择标签。
+1. 新建或选择账本，填写事项，按需选择一级或二级标签。
 2. 点击「开始记录」。关闭应用会保留未结束状态，重新打开后会按已保存的开始时间显示时长。
 3. 被打断时选择「分心一下」，结束分心后可继续原任务。有效时长按专注区间累计。
 4. 点击「结束记录」，进入账本明细查看、补记或修正。日期和时间按北京时间（UTC+8）显示。
@@ -37,6 +39,6 @@ Android 8.0 是安装下限，1.0.0 的 Android 环境验证使用 Android 17。
 - **使用者** — [客户端使用、迁移和故障排查](docs/usage.md)。
 - **自托管维护者** — [部署、升级和完整恢复](docs/deployment.md)。
 - **开发者** — [模块、构建与测试](docs/development.md) · [贡献指南](CONTRIBUTING.md)。
-- **版本维护者** — [发布手册](docs/maintainer.md) · [1.0.0 发布说明](docs/releases/1.0.0.md)。
+- **版本维护者** — [发布手册](docs/maintainer.md) · [2.0.0 发布说明](docs/releases/2.0.0.md)。
 
 问题可提交到 [GitHub Issues](https://github.com/Chanisyu/Lyushi/issues)。安全问题请按[安全策略](SECURITY.md)私下报告。项目采用 [Apache License 2.0](LICENSE)，第三方依赖遵循[各自许可证](THIRD_PARTY_NOTICES.md)。

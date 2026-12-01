@@ -4,13 +4,13 @@
 
 ## 兼容性
 
-| 层级 | 1.0.0 的接口与交付范围 |
+| 层级 | 2.0.0 的接口与交付范围 |
 | --- | --- |
 | 三端客户端 | Windows 11 x64 ZIP、Ubuntu 26.04 LTS amd64 DEB、Android 8.0 及以上 APK。Android 17 用于发行验收 |
 | 服务端 | Linux amd64 ZIP，默认部署示例使用 systemd 和 Caddy。Go 单进程内嵌网页，业务存储使用 SQLite |
-| 时间账本同步 | 协议 4，服务端报告最低兼容客户端 0.6.0。0.4.0 仍使用协议 2 |
-| 饮水同步 | 协议 1，要求 0.8.0 或更新客户端，以及报告 `waterProtocol=1` 的服务端 |
-| 时间账本导入 | 导出格式 3，可导入格式 1、2、3。客户端文件上限 32 MiB，网页请求正文上限 8 MiB |
+| 时间账本同步 | 协议 5，最低兼容客户端 2.0.0。1.0.0 使用协议 4 |
+| 饮水同步 | 独立协议 1。连接至 2.0.0 服务端仍需通过当前账户协议验证 |
+| 时间账本导入 | 导出格式 4，可导入格式 1 至 4。客户端文件上限 32 MiB，网页请求正文上限 8 MiB |
 | 饮水导入 | 独立饮水 JSON，客户端文件上限 32 MiB。服务器完整恢复使用 ZIP |
 
 协议版本、应用版本和备份格式分别演进。切换到新服务器、从旧单用户服务迁移，以及从完整服务器备份恢复时，请先按相应流程确认数据归属和同步身份。
@@ -40,7 +40,7 @@ curl --fail http://127.0.0.1:8093/health
 
 将 [Caddy 配置示例](../deploy/Caddyfile.example)合并至已有站点，替换为实际域名。网页使用 `/lyushi/`，客户端服务器地址使用 `/lyushi-api`。以默认配置路径为例，先运行 `sudo caddy validate --config /etc/caddy/Caddyfile`，验证通过后运行 `sudo systemctl reload caddy`。
 
-本机 `/health` 和外部 `/lyushi-api/health` 应返回 `protocol=4`、`minimumClient=0.6.0` 与 `waterProtocol=1`。在网页以 `admin` 完成首次改密后，创建普通用户和对应设备。忘记管理员密码时，可通过服务器本地重置命令取得新临时密码。
+本机 `/health` 和外部 `/lyushi-api/health` 应返回 `protocol=5`、`minimumClient=2.0.0` 与 `waterProtocol=1`。在网页以 `admin` 完成首次改密后，创建普通用户和对应设备。忘记管理员密码时，可通过服务器本地重置命令取得新临时密码。
 
 ```bash
 sudo -u lyushi /opt/lyushi/lyushi-server --db /var/lib/lyushi/sync.sqlite \
@@ -59,7 +59,7 @@ sudo -u lyushi /opt/lyushi/lyushi-server --db /var/lib/lyushi/sync.sqlite \
 
 ### 升级现有协议 4 服务
 
-本节说明 1.0.0 的部署。升级至当前未发布的 2.0.0 源码构建时，参见[协议 5 升级与保留数据](tag-and-startup-sync.md#升级与保留数据)。
+已有 1.0.0 多用户部署可沿用原账户、设备密钥和 HTTPS 配置。请同时准备 2.0.0 客户端。[协议 5 升级与保留数据](tag-and-startup-sync.md#升级与保留数据)
 
 在默认部署路径下，进入新版服务端 ZIP 的解压目录并执行 `sudo bash ./upgrade-server.sh "$PWD"`。脚本会为备份和程序交换停服，备份数据库、程序和单元文件，启动后核对账户归属、设备及历史数据。升级失败时尝试恢复旧程序与单元文件。升级完成后再检查客户端同步、网页后台与最新备份是否可读。使用自定义端口或路径的部署应先核对脚本中的固定路径。
 

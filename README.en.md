@@ -8,20 +8,22 @@ Lyushi is a personal time tracker inspired by Alexander Lyubishchev's time-loggi
 
 ## Download and install
 
-The current stable release is **1.0.0**. Choose the package for your device under **Assets** on the release page.
+The current stable release is **2.0.0**. Choose the package for your device under **Assets** on the release page.
 
 | Platform | Package | Installation |
 | --- | --- | --- |
-| Android 8.0 or later | [Android APK](https://github.com/Chanisyu/Lyushi/releases/download/v1.0.0/lyushi-android-1.0.0.apk) | Open the APK to install it |
-| Windows 11 x64 | [Windows ZIP](https://github.com/Chanisyu/Lyushi/releases/download/v1.0.0/lyushi-windows-1.0.0-x64.zip) | Extract the entire ZIP and run `Lyushi-1.0.0/lyushi.exe` |
-| Ubuntu 26.04 LTS amd64 | [Ubuntu DEB](https://github.com/Chanisyu/Lyushi/releases/download/v1.0.0/lyushi_1.0.0_amd64.deb) | Run `sudo apt install ./lyushi_1.0.0_amd64.deb` |
-| Linux amd64 server | [Server ZIP](https://github.com/Chanisyu/Lyushi/releases/download/v1.0.0/lyushi-server-1.0.0-linux-amd64.zip) | Follow the [deployment guide](docs/guide.en.md#deployment) to enable device sync |
+| Android 8.0 or later | [Android APK](https://github.com/Chanisyu/Lyushi/releases/download/v2.0.0/lyushi-android-2.0.0.apk) | Open the APK to install it |
+| Windows 11 x64 | [Windows ZIP](https://github.com/Chanisyu/Lyushi/releases/download/v2.0.0/lyushi-windows-2.0.0-x64.zip) | Extract the entire ZIP and run `Lyushi-2.0.0/lyushi.exe` |
+| Ubuntu 26.04 LTS amd64 | [Ubuntu DEB](https://github.com/Chanisyu/Lyushi/releases/download/v2.0.0/lyushi_2.0.0_amd64.deb) | Run `sudo apt install ./lyushi_2.0.0_amd64.deb` |
+| Linux amd64 server | [Server ZIP](https://github.com/Chanisyu/Lyushi/releases/download/v2.0.0/lyushi-server-2.0.0-linux-amd64.zip) | Follow the [deployment guide](docs/guide.en.md#deployment) to enable device sync |
 
-Android 8.0 is the installation minimum. The 1.0.0 release was tested on Android 17. Verify downloads with [SHA256SUMS.txt](https://github.com/Chanisyu/Lyushi/releases/download/v1.0.0/SHA256SUMS.txt). Follow the [migration steps](docs/guide.en.md#migrate-from-an-android-preview) before replacing a debug-signed Android preview.
+Android 8.0 is the installation minimum. The 2.0.0 release was tested on Android 17. Verify downloads with [SHA256SUMS.txt](https://github.com/Chanisyu/Lyushi/releases/download/v2.0.0/SHA256SUMS.txt). Follow the [migration steps](docs/guide.en.md#migrate-from-an-android-preview) before replacing a debug-signed Android preview.
+
+For sync, upgrade the server and all clients together when moving from 1.0.0. Existing server data, accounts and device keys are retained. [Upgrade guide](docs/guide.en.md#upgrades-and-backups)
 
 ## Start tracking
 
-1. Create or select a ledger, enter an activity, and optionally select a tag.
+1. Create or select a ledger, enter an activity, and optionally select a primary tag or a subtag.
 2. Select **开始记录** (Start recording). If you close and reopen the app, elapsed time is calculated from the saved start time.
 3. Select **分心一下** (Record an interruption) when interrupted. When it ends, return to the original task. Only focus intervals count toward its effective time.
 4. Select **结束记录** (Stop recording), then open the ledger to review, add or correct entries. Dates and times are displayed in Beijing time (UTC+8).
@@ -37,6 +39,6 @@ The clients work standalone. To enable sync, deploy the Go and SQLite service, c
 - **Users** — [Tracking, migration and troubleshooting](docs/guide.en.md).
 - **Server operators** — [Deployment, upgrades and backups](docs/guide.en.md#deployment).
 - **Contributors** — [Build and test](docs/guide.en.md#building-from-source) · [Contribution guidelines](CONTRIBUTING.md#english).
-- **Maintainers** — [Release runbook](docs/maintainer.md) and [1.0.0 release notes](docs/releases/1.0.0.md) in Chinese.
+- **Maintainers** — [Release runbook](docs/maintainer.md) and [2.0.0 release notes](docs/releases/2.0.0.md) in Chinese.
 
 File regular bug reports in [GitHub Issues](https://github.com/Chanisyu/Lyushi/issues). For security reports, follow the [security policy](SECURITY.md#english). Lyushi uses [Apache License 2.0](LICENSE). [Third-party components](THIRD_PARTY_NOTICES.md) retain their own licenses.

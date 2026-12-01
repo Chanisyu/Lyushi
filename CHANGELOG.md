@@ -2,7 +2,7 @@
 
 每个版本记录用户可见的变化。下载、兼容性及升级路径见[各版本发行说明](docs/README.md#开发与发布)。标注日期的历史开发里程碑可在 Git 中追溯，公开安装包以 [GitHub Releases](https://github.com/Chanisyu/Lyushi/releases) 为准。
 
-## 未发布
+## 2.0.0 — 2026-12-01
 
 ### 新增
 

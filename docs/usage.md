@@ -2,7 +2,7 @@
 
 [项目首页](../README.md) · [文档导航](README.md) · [English guide](guide.en.md)
 
-本页以已发行的 1.0.0 为基准。当前开发版的开屏核对和二级标签见[开屏同步与两级标签](tag-and-startup-sync.md)。
+2.0.0 的开屏核对及标签管理见[开屏同步与两级标签](tag-and-startup-sync.md)。
 
 ## 安装与校验
 

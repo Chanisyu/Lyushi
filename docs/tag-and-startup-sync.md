@@ -1,6 +1,6 @@
 # 开屏同步与两级标签
 
-本页说明尚未发行的 2.0.0 源码。公开正式版仍以[发行页](https://github.com/Chanisyu/Lyushi/releases/latest)为准。
+本页适用于柳时 2.0.0。安装包和升级概览见[发行说明](releases/2.0.0.md)。
 
 ## 直接记录，后台核对
 
