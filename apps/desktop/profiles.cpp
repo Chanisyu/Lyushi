@@ -1,4 +1,5 @@
 #include "profiles.h"
+#include "syncclient.h"
 #include "vault.h"
 #include <QtWidgets>
 #include <QCryptographicHash>
@@ -15,9 +16,10 @@ QString accountServer(const QString &profile){return QSettings().value("accounts
 QJsonObject identifyAccount(const QString &address,const QString &key){
  const QUrl base(address);ensure(base.isValid()&&base.scheme()=="https"&&!base.host().isEmpty()&&base.userInfo().isEmpty()&&!base.hasQuery()&&!base.hasFragment(),QStringLiteral("请输入有效 HTTPS 服务器地址"));
  ensure(QRegularExpression("^[0-9a-f]{64}$").match(key).hasMatch(),QStringLiteral("设备密钥须为 64 位小写十六进制文字"));
- QNetworkAccessManager manager;QNetworkRequest request(QUrl(address+"/v1/device"));request.setRawHeader("Authorization","Bearer "+key.toUtf8());request.setRawHeader("X-Lyushi-Protocol","4");request.setTransferTimeout(15000);request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::ManualRedirectPolicy);
+ QNetworkAccessManager manager;QNetworkRequest request(QUrl(address+"/v1/device"));request.setRawHeader("Authorization","Bearer "+key.toUtf8());request.setRawHeader("X-Lyushi-Protocol",lyushiSyncProtocol);request.setTransferTimeout(15000);request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::ManualRedirectPolicy);
  auto *reply=manager.get(request);QEventLoop loop;QObject::connect(reply,&QNetworkReply::finished,&loop,&QEventLoop::quit);loop.exec();
- ensure(reply->error()==QNetworkReply::NoError&&reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt()==200,QStringLiteral("账户验证失败，请核对服务器地址、设备密钥及账户状态"));
+ const int status=reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+ ensure(reply->error()==QNetworkReply::NoError&&status==200,status==426 ? QStringLiteral("客户端与服务端同步协议不兼容，请统一升级") : QStringLiteral("账户验证失败，请核对服务器地址、设备密钥及账户状态"));
  const auto raw=reply->readAll();ensure(raw.size()<=16384,QStringLiteral("账户响应过大"));const auto info=QJsonDocument::fromJson(raw).object();
  for(const auto &field:{"userId","serverId"})ensure(QRegularExpression("^[0-9a-f]{64}$").match(info[field].toString()).hasMatch(),QStringLiteral("账户身份格式无效"));return info;
 }

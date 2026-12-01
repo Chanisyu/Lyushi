@@ -171,7 +171,7 @@ func TestPaginationAndAuthentication(t *testing.T) {
 	serve := func(token string) int {
 		r := httptest.NewRequest(http.MethodPost, "/v1/sync", bytes.NewReader(body))
 		r.Header.Set("Authorization", "Bearer "+token)
-		r.Header.Set("X-Lyushi-Protocol", "4")
+		r.Header.Set("X-Lyushi-Protocol", syncProtocol)
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		s.handler().ServeHTTP(w, r)

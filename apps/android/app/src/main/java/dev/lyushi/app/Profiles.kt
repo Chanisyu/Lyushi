@@ -25,8 +25,9 @@ internal fun deviceIdentity(address: String, key: String): JSONObject {
     val connection = url.openConnection() as HttpsURLConnection
     try {
         connection.instanceFollowRedirects = false; connection.connectTimeout = 10000; connection.readTimeout = 15000
-        connection.setRequestProperty("Authorization", "Bearer $key"); connection.setRequestProperty("X-Lyushi-Protocol", "4")
-        check(connection.responseCode == 200) { if (connection.responseCode == 401) "设备密钥无效、已撤销或账户已停用" else "账户验证未完成，请核对服务器连接" }
+        connection.setRequestProperty("Authorization", "Bearer $key"); connection.setRequestProperty("X-Lyushi-Protocol", LYUSHI_SYNC_PROTOCOL)
+        val code = connection.responseCode
+        check(code == 200) { when(code) { 401 -> "设备密钥无效、已撤销或账户已停用"; 426 -> "客户端与服务端同步协议不兼容，请统一升级"; else -> "账户验证未完成，请核对服务器连接" } }
         val bytes = connection.inputStream.use { input ->
             val output = java.io.ByteArrayOutputStream(); val chunk=ByteArray(4096)
             while(true) { val count=input.read(chunk);if(count<0)break;check(output.size()+count<=16384) { "账户响应过大" };output.write(chunk,0,count) }

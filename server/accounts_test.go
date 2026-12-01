@@ -34,7 +34,7 @@ func deviceRequest(s *Service, key, method, path string, value any) *httptest.Re
 	r := httptest.NewRequest(method, "https://test.local"+path, bytes.NewReader(body))
 	r.Header.Set("Authorization", "Bearer "+key)
 	r.Header.Set("Content-Type", "application/json")
-	r.Header.Set("X-Lyushi-Protocol", "4")
+	r.Header.Set("X-Lyushi-Protocol", syncProtocol)
 	w := httptest.NewRecorder()
 	s.handler().ServeHTTP(w, r)
 	return w

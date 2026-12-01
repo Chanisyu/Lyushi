@@ -173,6 +173,10 @@ func (s *Service) device(r *http.Request) (User, string, string, error) {
 	}
 	return u, id, label, nil
 }
+
+// 协议 5 增加标签层级和顺序。旧版本不能正确合并新字段，须在业务事务开始前拒绝。
+const syncProtocol = "5"
+
 func (s *Service) deviceEndpoint(w http.ResponseWriter, r *http.Request) {
 	s.catalog.gate.Lock()
 	defer s.catalog.gate.Unlock()
@@ -181,8 +185,8 @@ func (s *Service) deviceEndpoint(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 401, "unauthorized")
 		return
 	}
-	if r.Header.Get("X-Lyushi-Protocol") != "4" {
-		jsonReply(w, 426, map[string]any{"error": "client_upgrade_required", "minimumClient": "0.6.0"})
+	if r.Header.Get("X-Lyushi-Protocol") != syncProtocol {
+		jsonReply(w, 426, map[string]any{"error": "client_upgrade_required", "minimumClient": "2.0.0"})
 		return
 	}
 	if r.Method == http.MethodGet {
@@ -220,7 +224,7 @@ func (s *Service) deviceEndpoint(w http.ResponseWriter, r *http.Request) {
 func (s *Service) accountHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		jsonReply(w, 200, map[string]any{"status": "ok", "protocol": 4, "minimumClient": "0.6.0", "waterProtocol": 1})
+		jsonReply(w, 200, map[string]any{"status": "ok", "protocol": json.Number(syncProtocol), "minimumClient": "2.0.0", "waterProtocol": 1})
 	})
 	slots := make(chan struct{}, 8)
 	endpoint := func(w http.ResponseWriter, r *http.Request) {

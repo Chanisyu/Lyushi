@@ -63,11 +63,29 @@ function parts(record){return record.segments||[{kind:'focus',started:record.sta
 function effective(record){return parts(record).filter(x=>x.kind==='focus').reduce((sum,x)=>sum+Math.max(0,(x.ended??Date.now())-x.started),0)}
 function localTime(ms){return new Date(ms+8*3600000).toISOString().slice(0,23)}
 function parseTime(input){if(!input.value)throw Error('请填写完整的北京时间');const ms=Date.parse(input.value+'+08:00');if(!Number.isFinite(ms))throw Error('时间格式无效');return ms}
-function tagChoice(parent,value,tags){const label=el('label','标签','field');const values=[['','无标签'],...tags.map(x=>[x.name,x.name])];if(value&&!values.some(x=>x[0]===value))values.push([value,value+'（已删除）']);const select=optionSelect(values,value||'');label.append(select);parent.append(label);return select}
-function setTag(record,tag){if(tag)record.tag=tag;else delete record.tag}
+/** 只比较同一父级的候选。历史快照保留两个独立名称，显示分隔符不参与身份。 */
+function tagSiblings(tags,parentId=''){
+ const compare=(a,b)=>a<b?-1:a>b?1:0;
+ return tags.filter(tag=>(tag.parentId||'')===parentId).sort((a,b)=>(a.position??Infinity)===(b.position??Infinity)
+  ?compare(a.name,b.name)||compare(a.id,b.id):(a.position??Infinity)-(b.position??Infinity));
+}
+function tagLabel(record){return record.tag?(record.childTag?`${record.tag} › ${record.childTag}`:record.tag):'无标签'}
+function tagChoice(parent,record,tags){
+ const label=el('label','标签','field'),key=(tag,childTag='')=>JSON.stringify([tag,childTag]);
+ const values=[[key(''),'无标签']];
+ for(const top of tagSiblings(tags)){
+  values.push([key(top.name),top.name]);
+  for(const child of tagSiblings(tags,top.id))values.push([key(top.name,child.name),`　${top.name} › ${child.name}`]);
+ }
+ const initial=key(record.tag||'',record.childTag||'');
+ if(!values.some(([value])=>value===initial))values.push([initial,tagLabel(record)+'（已删除）']);
+ const select=optionSelect(values,initial);label.append(select);parent.append(label);return select;
+}
+/** 显式清空一级标签时同时清空二级标签。 */
+function setTag(record,value){const [tag,childTag]=JSON.parse(value);if(tag)record.tag=tag;else delete record.tag;if(tag&&childTag)record.childTag=childTag;else delete record.childTag}
 
 /* 账户首次登录被限定在改密页面，服务端也独立执行同一限制。 */
-function useSession(result){sessionGeneration++;me=result.user;csrf=result.csrf;selected=me.id}
+function useSession(result){sessionGeneration++;me=result.user;csrf=result.csrf;selected=me.id;if(globalThis.location?.hash==='#conflicts')tab='conflicts'}
 /** 登录表单只在内存读取密码，成功后立即清空输入。 */
 function renderLogin(){
  sessionGeneration++;viewGeneration++;me=null;csrf='';selected='';tab='records';page=0;view=null;users=[];waterDay='';filters=emptyFilters();
@@ -182,13 +200,13 @@ function namedDialog(title,label,save){
  input.focus();
 }
 async function saveNamed(userId,kind,entity){const d=dialog(kind==='ledger'?'账本改名':'修改标签');const input=field(d.body,'名称',entity.name);d.actions.append(button('保存',async generation=>{await action(userId,{action:'save',kind,entity:{...entity,name:input.value},expectedVersion:entity.version});requireSession(generation);await load();d.close()},'primary'))}
-async function deleteEntity(userId,kind,entity){const generation=sessionGeneration,name=kind==='record'?entity.task:entity.name;let confirmation=name;if(kind==='ledger'){confirmation=prompt(`删除账本将同时删除全部任务及分心区间。请输入账本名称“${name}”：`);if(confirmation===null)return}else if(!confirm(`确认删除${kind==='record'?'整个任务及其全部区间':'标签'}“${name}”？`))return;await action(userId,{action:'delete',kind,id:entity.id,expectedVersion:entity.version,confirmation});requireSession(generation);await load()}
+async function deleteEntity(userId,kind,entity){const generation=sessionGeneration,name=kind==='record'?entity.task:entity.name;let confirmation=name;if(kind==='ledger'){confirmation=prompt(`删除账本将同时删除全部任务及分心区间。请输入账本名称“${name}”：`);if(confirmation===null)return}else{const detail=kind==='record'?'整个任务及其全部区间':entity.parentId?'二级标签':'一级标签及其已知二级候选';if(!confirm(`确认删除${detail}“${name}”？`))return}await action(userId,{action:'delete',kind,id:entity.id,expectedVersion:entity.version,confirmation});requireSession(generation);await load()}
 
 /* 编辑专注元数据与各区间时间，提交前只改本地副本；服务端再次校验版本和完整时间线。 */
 /** 编辑完整任务副本，专注元数据统一，分心与时间区间分别保存。 */
 function recordDialog(current,ledgerId,record=null,segmentsOnly=false){const data=record?structuredClone(record):{id:crypto.randomUUID(),ledgerId:ledgerId||current.ledgers[0]?.id,task:'',started:Date.now()-60000,ended:Date.now(),deleted:false,revision:1};if(!data.ledgerId){notify('请先新建账本');return}const d=dialog(segmentsOnly?'分段明细':'任务记录');if(record?.ended===null){d.body.append(el('p','进行中的任务只读，请在客户端结束后修改。','muted'));for(const p of parts(record))d.body.append(el('p',`${p.kind==='focus'?'专注 · '+record.task:'分心 · '+p.task}　${time(p.started)} → ${time(p.ended)}`));return}
- const name=field(d.body,'原任务事项',data.task);const tag=tagChoice(d.body,data.tag,current.tags);const section=el('div');d.body.append(section);const inputs=[];
- for(const [i,p]of parts(data).entries()){const box=el('div','','segment');box.append(el('h3',`${i+1} · ${p.kind==='focus'?'专注':'分心'}`));const entry={part:p};if(p.kind==='distraction'){entry.task=field(box,'分心事项',p.task);entry.tag=tagChoice(box,p.tag,current.tags)}const grid=el('div','','grid');entry.start=field(grid,'开始（北京时间）',localTime(p.started),'datetime-local');entry.end=field(grid,'结束（北京时间）',localTime(p.ended),'datetime-local');entry.start.step=entry.end.step='0.001';box.append(grid);section.append(box);inputs.push(entry)}
+ const name=field(d.body,'原任务事项',data.task);const tag=tagChoice(d.body,data,current.tags);const section=el('div');d.body.append(section);const inputs=[];
+ for(const [i,p]of parts(data).entries()){const box=el('div','','segment');box.append(el('h3',`${i+1} · ${p.kind==='focus'?'专注':'分心'}`));const entry={part:p};if(p.kind==='distraction'){entry.task=field(box,'分心事项',p.task);entry.tag=tagChoice(box,p,current.tags)}const grid=el('div','','grid');entry.start=field(grid,'开始（北京时间）',localTime(p.started),'datetime-local');entry.end=field(grid,'结束（北京时间）',localTime(p.ended),'datetime-local');entry.start.step=entry.end.step='0.001';box.append(grid);section.append(box);inputs.push(entry)}
  d.actions.append(button('保存',async generation=>{data.task=name.value.trim();setTag(data,tag.value);if(!data.task)throw Error('事项不能为空');const changed=inputs.map(x=>{const p={...x.part,started:parseTime(x.start),ended:parseTime(x.end)};if(p.kind==='distraction'){p.task=x.task.value.trim();setTag(p,x.tag.value)}return p});if(data.segments)data.segments=changed;data.started=changed[0].started;data.ended=changed.at(-1).ended;await action(current.user.id,{action:'save',kind:'record',entity:data,expectedVersion:record?.version||''});requireSession(generation);await load();d.close()},'primary'))
 }
 /** 先检查认证和导出结果，再生成本机下载，不把错误 JSON 当作备份。 */
@@ -259,7 +277,7 @@ function renderRecordResults(parent,current,ledgerId){
   const buttons=controls(button(record.ended===null?'查看状态':'修改',()=>recordDialog(current,ledgerId,record)),button('分段明细',()=>recordDialog(current,ledgerId,record,true)));
   if(record.ended!==null)buttons.append(button('删除',()=>deleteEntity(userId,'record',record),'danger'));
   const bookName=current.ledgers.find(x=>x.id===record.ledgerId)?.name||'已删除账本';
-  row(body,[record.task+'\n'+bookName,record.tag||'无标签',time(record.started)+'\n'+time(record.ended),duration(effective(record)),buttons]);
+  row(body,[record.task+'\n'+bookName,tagLabel(record),time(record.started)+'\n'+time(record.ended),duration(effective(record)),buttons]);
  }
  if(!current.items.length)parent.append(el('p','暂无记录','empty'));
  pager(parent,current.total);
@@ -307,7 +325,44 @@ function renderWater(parent){
  if(!current.items.length)parent.append(el('p','当天暂无记录','empty'));
  pager(parent,current.total);
 }
-function renderTags(parent){const userId=view.user.id;parent.append(el('h1','标签'),el('p','标签由本账户各账本共用。删除候选项保留任务中的历史名称。','muted'));parent.append(controls(button('新增标签',()=>namedDialog('新增标签','标签名称',name=>action(userId,{action:'save',kind:'tag',entity:{name,deleted:false,revision:1}})),'primary')));const body=table(parent,['标签名称','操作']);for(const tag of view.items)row(body,[tag.name,controls(button('删除',()=>deleteEntity(userId,'tag',tag),'danger'))]);pager(parent,view.total)}
+/** 标签管理按同级分组，排序操作携带打开列表时看到的版本和原账户。 */
+function renderTags(parent){
+ const current=view,userId=current.user.id;
+ const roots=tagSiblings(current.tags);
+ const add=(parentId='')=>namedDialog(parentId?'新增二级标签':'新增一级标签','标签名称',name=>action(userId,{action:'save',kind:'tag',entity:{name,deleted:false,revision:1,...(parentId?{parentId}:{})}}));
+ parent.append(el('h1','标签'),el('p','拖动同行标签调整顺序。删除一级标签会移除已知的二级候选，任务历史仍保留名称。','muted'));
+ parent.append(controls(button('新增一级标签',()=>add(),'primary')));
+ function group(container,items,parentId=''){
+  const body=table(container,[parentId?'二级标签':'一级标签','操作']);
+  let dragging=-1,saving=false;
+  async function move(from,to){
+   if(from<0||from===to||to<0||to>=items.length||saving||view!==current)return;
+   const order=items.map(({id,version})=>({id,version}));
+   order.splice(to,0,...order.splice(from,1));
+   const generation=sessionGeneration;saving=true;
+   try{await action(userId,{action:'order_tags',parentId,tagOrder:order});requireSession(generation);if(view===current)await load()}
+   finally{saving=false}
+  }
+  items.forEach((tag,index)=>{
+   const actions=controls();
+   if(index>0)actions.append(button('上移',()=>move(index,index-1)));
+   if(index+1<items.length)actions.append(button('下移',()=>move(index,index+1)));
+   actions.append(button('删除',()=>deleteEntity(userId,'tag',tag),'danger'));
+   row(body,[tag.name,actions]);
+   const item=body.lastElementChild;
+   item.draggable=items.length>1;
+   item.addEventListener('dragstart',event=>{dragging=index;event.dataTransfer?.setData('text/plain',tag.id)});
+   item.addEventListener('dragend',()=>{dragging=-1});
+   item.addEventListener('dragover',event=>{if(dragging>=0)event.preventDefault()});
+   item.addEventListener('drop',event=>{if(dragging<0)return;event.preventDefault();move(dragging,index).catch(reportFailure);dragging=-1});
+  });
+ }
+ group(parent,roots);
+ for(const root of roots){
+  const panel=el('section','','panel');panel.append(el('h2',root.name),controls(button('新增二级标签',()=>add(root.id))));
+  group(panel,tagSiblings(current.tags,root.id),root.id);parent.append(panel);
+ }
+}
 function secretDialog(title,secret){const d=dialog(title);d.body.append(el('p','以下内容仅本次显示，请妥善保存。关闭后不能再次查看原文。','muted'),el('pre',secret,'secret'));d.actions.replaceChildren(button('复制',async()=>{await navigator.clipboard.writeText(secret);notify('已复制')}),button('已保存，关闭',d.close,'primary'))}
 /** 一次性显示生成或轮换后的设备密钥，撤销需要明确确认。 */
 function renderDevices(parent){
@@ -367,8 +422,50 @@ function renderUsers(parent){
 }
 /** 分页展示审计元信息，保留期由服务端执行。 */
 async function renderAudit(parent){parent.append(el('h1','操作日志'),el('p','记录近 180 天的账户、设备及业务变更，不包含密码和设备密钥原文。','muted'));const data=await api('audit?page='+page),body=table(parent,['时间','操作人','目标账户','操作','对象']);const names={login:'登录',login_failed:'登录失败',create_user:'创建用户',delete_user:'删除用户',user_status:'修改账户状态',reset_password:'重置密码',change_password:'修改密码',create_device:'创建设备',rotate_device:'重置设备密钥',revoke_device:'撤销设备',save_record:'保存任务',save_ledger:'保存账本',save_tag:'保存标签',delete_record:'删除任务',delete_ledger:'删除账本',delete_tag:'删除标签',import_backup:'导入备份',water_manual:'补记饮水',water_correct:'更正饮水',water_void:'作废饮水',profile:'修改账户名称'};for(const item of data.items)row(body,[time(item.at),item.actor||'未登录',item.target,names[item.action]||item.action,item.objectId]);const bar=controls(button('上一页',async()=>{page=Math.max(0,page-1);await load()}),button('下一页',async()=>{if(data.items.length===50){page++;await load()}}));parent.append(bar)}
-/** 只读展示完整冲突分段，不提供重启计时或强制覆盖入口。 */
-function renderConflicts(parent){parent.append(el('h1','冲突历史'),el('p','以下为保留的不同版本，查看不会恢复计时，也不会覆盖当前任务。','muted'));for(const content of view.items){const entity=content.entity,box=el('div','','panel conflict');if(content.kind==='record'){box.append(el('h3',entity.task),el('p',`标签：${entity.tag||'无标签'}　${entity.deleted?'删除状态':''}`));for(const p of parts(entity))box.append(el('p',`${p.kind==='focus'?'专注 · '+entity.task:'分心 · '+p.task}\n${time(p.started)} → ${time(p.ended)}${p.ended===null?'（存档）':''}`))}else box.append(el('h3',entity.name),el('p',entity.deleted?'删除状态':'历史版本'));parent.append(box)}if(!view.items.length)parent.append(el('p','暂无冲突历史','empty'));pager(parent,view.total)}
+/** 待处理项使用当前版本并提供明确动作。下方历史档案始终只读。 */
+function renderConflicts(parent){
+ const current=view,userId=current.user.id;
+ parent.append(el('h1','同步冲突'));
+ async function resolve(mode,kind,entity,versions,message,generation){
+  if(view!==current||!confirm(message))return;
+  await action(userId,{action:mode,kind,id:entity.id,expectedVersion:entity.version,reviewVersions:versions});
+  requireSession(generation);if(view===current)await load();
+ }
+ function summary(section,kind,entity,history=false){
+  const box=el('div','','panel conflict');
+  if(kind==='record'){
+   box.append(el('h3',entity.task),el('p',`标签：${tagLabel(entity)} · ${entity.deleted?'删除状态':entity.ended===null&&history?'未结束（存档）':entity.ended===null?'进行中':'已结束'}`));
+   for(const p of parts(entity))box.append(el('p',`${p.kind==='focus'?'专注 · '+entity.task:'分心 · '+p.task}\n${time(p.started)} → ${time(p.ended)}`));
+  }else box.append(el('h3',entity.name),el('p',entity.deleted?'删除状态':'保留状态'));
+  section.append(box);return box;
+ }
+ for(const group of current.reviewGroups??[]){
+  const section=el('section');section.append(el('h2','同一内容的并发版本'));
+  const versions=group.heads.map(head=>head.version);
+  for(const head of group.heads){const box=summary(section,group.kind,head);
+   box.append(button('采用此版本',generation=>resolve('review_version',group.kind,head,versions,'采用此版本？本组的其他内容将归档。',generation),'primary'));
+  }
+  parent.append(section);
+ }
+ const active=current.activeReviews??[];
+ if(active.length){
+  const section=el('section');section.append(el('h2','多条任务同时计时'),el('p','请选择不应继续计时的任务，将其移入历史冲突。','muted'));
+  const versions=active.map(record=>record.version);
+  for(const record of active){const box=summary(section,'record',record);
+   box.append(button('归档并移出计时',generation=>resolve('review_active','record',record,versions,'确认将此任务归档并移出计时？原始起止状态在冲突历史中保留。',generation),'danger'));
+  }
+  parent.append(section);
+ }
+ for(const item of current.orphanReviews??[]){const section=el('section');section.append(el('h2','所属账本或标签已删除'));
+  const box=summary(section,item.kind,item.entity);
+  box.append(button('移入冲突历史',generation=>resolve('review_orphan',item.kind,item.entity,[],'确认归档这项内容？归档后可在冲突历史查看。',generation),'danger'));
+  parent.append(section);
+ }
+ parent.append(el('h2','冲突历史'),el('p','历史档案仅供查看。','muted'));
+ for(const content of current.items)summary(parent,content.kind,content.entity,true);
+ if(!current.items.length)parent.append(el('p','暂无冲突历史','empty'));
+ pager(parent,current.total);
+}
 /** 本人密码修改不受管理员当前查看账户选择的影响。 */
 function renderSettings(parent){
  const generation=sessionGeneration,userId=me.id;

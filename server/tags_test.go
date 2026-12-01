@@ -73,7 +73,7 @@ func TestProtocolUpgradeGate(t *testing.T) {
 	s := testService(t)
 	_, key := testAccountDevice(t, s, "member", "user")
 	body, _ := json.Marshal(Request{Operations: []Operation{ledgerOp("rejected-ledger", "", "不应写入")}})
-	for _, version := range []string{"", "1", "2", "3", "5"} {
+	for _, version := range []string{"", "1", "2", "3", "4", "6"} {
 		r := httptest.NewRequest(http.MethodPost, "/v1/sync", bytes.NewReader(body))
 		r.Header.Set("Authorization", "Bearer "+key)
 		r.Header.Set("X-Lyushi-Protocol", version)

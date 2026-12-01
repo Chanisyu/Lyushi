@@ -5,11 +5,13 @@ import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
 import android.view.MotionEvent
+import android.view.DragEvent
 import android.view.View
 import android.widget.*
 import org.json.JSONObject
@@ -41,7 +43,7 @@ class MainActivity : Activity() {
     private lateinit var action: TimerButton
     private lateinit var ledgerSpinner: Spinner
     private lateinit var tagSpinner: Spinner
-    private var selectedTag = ""
+    private var selectedTag = TaskTag()
     private lateinit var status: TextView
     private lateinit var sync: SyncClient
     private val dialogs = mutableListOf<AlertDialog>()
@@ -77,6 +79,8 @@ class MainActivity : Activity() {
             if (screen == "settings") updateSettingsLocks()
         }
     private var syncRefreshPending = false
+    private var startupPrompt: AlertDialog? = null
+    private var openConflictPage: Uri? = null
     /** 系统文件选择器可跨同步和旋转返回，操作范围独立于届时的主页面选择。 */
     private data class LedgerFileRequest(val mode: Int, val profile: String, val ledgerId: String?) {
         val requestCode: Int get() = if (mode == 0) 100 else 101
@@ -141,6 +145,18 @@ class MainActivity : Activity() {
                 if (reconnected) Toast.makeText(this, "已重新连接服务器，双方内容均已保留；冲突可在结束记录后查看。", Toast.LENGTH_LONG).show()
             }
         }
+        sync.startupReview = { safely { startupPrompt?.dismiss(); showStartupReview() } }
+        sync.startupOffline = {
+            if (startupPrompt?.isShowing != true) AlertDialog.Builder(this).setTitle("暂未连上服务器")
+                .setMessage("首同步未完成，本机操作已保留。重新连接后仍会先核对服务器状态。")
+                .setPositiveButton("继续离线记录",null).create().also { startupPrompt=it; it.show() }
+        }
+        sync.ledgerSettled = {
+            if (loadedProfile == activeProfile(preferences)) openConflictPage?.let { address ->
+                openConflictPage=null
+                safely { startActivity(Intent(Intent.ACTION_VIEW,address)) }
+            }
+        }
         showMain()
         // 恢复旋转前输入时保留原版本，不能把旧草稿无条件套用到远端最新任务。
         if (savedInstanceState?.getString("activeDraftSession") == draftSession) {
@@ -165,7 +181,7 @@ class MainActivity : Activity() {
     }
     override fun onDestroy() {
         preferences.unregisterOnSharedPreferenceChangeListener(profileListener)
-        sync.close(); waterDialog?.dismiss(); dialogs.toList().forEach { it.dismiss() }
+        sync.close(); startupPrompt?.dismiss(); waterDialog?.dismiss(); dialogs.toList().forEach { it.dismiss() }
         // 排在全部文件操作之后关闭数据库，避免后台任务与页面销毁竞争句柄。
         worker.execute { store.close() }; worker.shutdown(); super.onDestroy()
     }
@@ -189,6 +205,29 @@ class MainActivity : Activity() {
         viewport.requestApplyInsets(); root.addView(label(title, 30f))
     }
     private fun idle() { check(!busy && store.active() == null) { "请先结束记录或等待文件处理完成" } }
+    /** 标准前缀映射到后台，其余路径访问同步服务的内嵌后台，不附带设备凭证。 */
+    private fun conflictAddress(): Uri {
+        val url = Uri.parse(accountAddress(preferences,loadedProfile))
+        val path = url.path.orEmpty().trimEnd('/')
+        val consolePath = if (path.endsWith("/lyushi-api")) "${path.removeSuffix("/lyushi-api")}/lyushi" else path
+        return url.buildUpon().path("$consolePath/").clearQuery().fragment("conflicts").build()
+    }
+
+    private fun showStartupReview() {
+        if (!sync.reviewPending || startupPrompt?.isShowing == true) return
+        val pending = store.startupConflicts()
+        if (pending.length() == 0) { sync.finishStartupReview(pending,false); return }
+        val items = pending.objects().take(8).joinToString("\n") { it.getString("name").take(120) }
+        val more = if (pending.length() > 8) "\n另有 ${pending.length()-8} 项" else ""
+        startupPrompt = AlertDialog.Builder(this).setTitle("首同步冲突")
+            .setMessage("以下本机操作与服务器状态冲突：\n$items$more\n\n网页核对会先保留并上传本机操作。舍弃只移除这批尚未发出的冲突操作。")
+            .setNegativeButton("稍后",null)
+            .setNeutralButton("舍弃冲突操作") { _,_ -> safely { sync.finishStartupReview(pending,true); showMain() } }
+            .setPositiveButton("保留并在网页处理") { _,_ -> safely {
+                val url=conflictAddress()
+                sync.finishStartupReview(pending,false); openConflictPage=url
+            } }.create().also { it.show() }
+    }
     /** 同步发生在文件或连接操作期间时，保留刷新请求，待当前操作完成后应用。 */
     private fun refreshSynchronizedView() {
         if (syncRefreshPending && !busy) {
@@ -257,22 +296,17 @@ class MainActivity : Activity() {
         taskRow.addView(task, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         if (current != null) taskRow.addView(button("修改") { editActive() })
         root.addView(taskRow)
-        // 新增及删除入口位于下拉框右侧；管理标签时保留尚未提交的事项输入。
+        // 管理标签时保留尚未提交的事项输入，开始记录仍可直接从下拉选择任一级。
         root.addView(label("标签（可选）", 14f))
         val tagRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        tagSpinner = tagChoice(current?.let { segmentRecord(it, taskSegments(it).lastIndex).optString("tag") } ?: selectedTag, current != null)
+        val visibleTag = current?.let { TaskTag.read(segmentRecord(it,taskSegments(it).lastIndex)) }
+        if (visibleTag == null && !store.canUseTag(selectedTag)) {
+            val primary = TaskTag(selectedTag.primary)
+            selectedTag = if (store.canUseTag(primary)) primary else TaskTag()
+        }
+        tagSpinner = tagChoice(visibleTag ?: selectedTag, current != null, updateMainSelection = true)
         tagRow.addView(tagSpinner, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)); locked.add(tagSpinner)
-        tagRow.addView(button("删除") {
-            idle(); val name = chosenTag(tagSpinner); check(name.isNotEmpty()) { "请先选择标签" }
-            AlertDialog.Builder(this).setTitle("删除标签").setMessage("删除标签“$name”？历史任务保留原标签，删除会同步到其他设备。")
-                .setNegativeButton("取消", null).setPositiveButton("删除") { _, _ -> safely {
-                    idle(); val draft = task.text.toString(); store.deleteTag(name); selectedTag = ""; showMain(); task.setText(draft); sync.request(true)
-                } }.create().present()
-        }.also { locked.add(it) })
-        tagRow.addView(button("新增") {
-            idle(); val draft = task.text.toString()
-            promptName("新增标签（最多 200 字）", "") { selectedTag = store.addTag(it); showMain(); task.setText(draft); sync.request(true) }
-        }.also { locked.add(it) }); root.addView(tagRow)
+        tagRow.addView(button("管理标签") { idle(); showTagManagement() }.also { locked.add(it) }); root.addView(tagRow)
         elapsed = label("00:00:00", 42f).apply { gravity = android.view.Gravity.CENTER }; root.addView(elapsed)
         action = TimerButton(this).apply {
             isAllCaps = false
@@ -282,7 +316,8 @@ class MainActivity : Activity() {
                 check(screen == "main" && view === action && loadedProfile == activeProfile(preferences)) {
                     "计时页面已更新，请核对后再操作"
                 }
-                store.applyTimerAction(intended, selected, task.text.toString(), chosenTag(tagSpinner))
+                val label = chosenTag(tagSpinner)
+                store.applyTimerAction(intended, selected, task.text.toString(), label.primary, label.child)
                 showMain()
                 sync.request(true)
             } }
@@ -300,7 +335,7 @@ class MainActivity : Activity() {
         root.addView(button("账本明细与管理") { idle(); check(selected.isNotEmpty()) { "请先新建账本" }; showDetails() }.also { locked.add(it) })
         root.addView(button("从 JSON 备份恢复") { chooseFile(0) }.also { locked.add(it) })
         root.addView(button("设置") { check(!busy); showSettings() })
-        root.addView(button("立即同步") { sync.request(true) })
+        root.addView(button("立即同步") { if (sync.reviewPending) showStartupReview() else sync.request(true) })
         root.addView(button("查看保留的冲突版本") { showConflicts() }.also { locked.add(it) })
         status = label("", 13f); root.addView(status); render()
     }
@@ -354,7 +389,7 @@ class MainActivity : Activity() {
     /** 保存旋转前的最新输入；捕获本身没有任何数据库副作用。 */
     private fun captureActiveDraft(): ActiveMetadataDraft? = activeDraft?.also {
         it.name = activeDraftName?.text?.toString() ?: it.name
-        it.tag = activeDraftTag?.let { choice -> chosenTag(choice) } ?: it.tag
+        activeDraftTag?.let { choice -> val tag = chosenTag(choice); it.tag = tag.primary; it.childTag = tag.child }
     }
     /** 远端更新只标记表单过期，保留文字和标签供用户核对、复制或取消。 */
     private fun checkActiveDraft() {
@@ -373,13 +408,14 @@ class MainActivity : Activity() {
         check(!busy); if (activeEditor?.isShowing == true) return
         val draft = restored ?: checkNotNull(store.active()) { "没有进行中的记录" }.let { current ->
             val visible = segmentRecord(current, taskSegments(current).lastIndex)
-            ActiveMetadataDraft(loadedProfile, current.getString("id"), current.getString("version"), isDistracted(current), visible.optString("tag"), visible.getString("task"), visible.optString("tag"))
+            val tag = TaskTag.read(visible)
+            ActiveMetadataDraft(loadedProfile, current.getString("id"), current.getString("version"), isDistracted(current), tag.primary, visible.getString("task"), tag.primary, tag.child, tag.child)
         }
         val fields = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24,0,24,0) }
         val hint = label(if (draft.distracted) "仅修改当前分心，原任务和先前分心保持原样。计时继续。" else "名称与标签应用于本次任务的全部专注区间。计时继续。",14f)
         fields.addView(hint)
         val name = EditText(this).apply { setText(draft.name); maxLines = 4; contentDescription = "当前事项草稿" }; fields.addView(name)
-        fields.addView(label("标签")); val choice = tagChoice(draft.tag, true, setOf(draft.originalTag), false); fields.addView(choice)
+        fields.addView(label("标签")); val choice = tagChoice(TaskTag(draft.tag,draft.childTag), true, setOf(TaskTag(draft.originalTag,draft.originalChildTag))); fields.addView(choice)
         val dialog = AlertDialog.Builder(this).setTitle(if (draft.distracted) "修改当前分心" else "修改当前事项")
             .setView(ScrollView(this).apply { addView(fields) })
             .setPositiveButton("保存",null).setNegativeButton("取消",null).create()
@@ -390,7 +426,7 @@ class MainActivity : Activity() {
         // show 已创建按钮，立即替换默认关闭行为；不等待异步 OnShow，避免首帧点击漏保存。
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { safely {
             check(!busy); captureActiveDraft()
-            store.editActiveMetadata(draft.id, draft.version, draft.name, draft.tag)
+            store.editActiveMetadata(draft.id, draft.version, draft.name, draft.tag, draft.childTag)
             dialog.dismiss(); showMain(); sync.request(true)
         } }; checkActiveDraft()
     }
@@ -399,10 +435,12 @@ class MainActivity : Activity() {
         val current = checkNotNull(store.active()); check(!isDistracted(current)) { "请先返回原任务" }
         val fields = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24,0,24,0) }
         val name = EditText(this).apply { hint = "分心事项，留空记为分心" }; fields.addView(name)
-        fields.addView(label("标签")); val choice = tagChoice(""); fields.addView(choice)
+        fields.addView(label("标签")); val choice = tagChoice(TaskTag()); fields.addView(choice)
         val dialog = AlertDialog.Builder(this).setTitle("分心一下").setView(fields).setPositiveButton("开始分心",null).setNegativeButton("取消",null).create()
         dialog.setOnShowListener { dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { safely {
-            check(!busy); store.distract(name.text.toString(), chosenTag(choice), System.currentTimeMillis(), current.getString("version")); dialog.dismiss(); showMain(); sync.request(true)
+            check(!busy); val tag = chosenTag(choice)
+            store.distract(name.text.toString(), tag.primary, System.currentTimeMillis(), current.getString("version"), tag.child)
+            dialog.dismiss(); showMain(); sync.request(true)
         } } }; dialog.present()
     }
     /** 主任务汇总独立于时间区间列表，修改后重新读取聚合版本，避免覆盖另一设备的新数据。 */
@@ -412,29 +450,117 @@ class MainActivity : Activity() {
         viewedRecordId = record.getString("id")
         taskSegments(record).forEachIndexed { index, segment ->
             val item = segmentRecord(record,index); val kind = if (segment.getString("kind") == "focus") "专注" else "分心"
-            root.addView(button("$kind · ${item.getString("task")}\n${dateText(item.getLong("started"))} → ${dateText(item.getLong("ended"))}\n${durationText(item.getLong("ended")-item.getLong("started"))} · ${item.optString("tag", "无标签")}") { edit(record.getString("ledgerId"),record,index) })
+            root.addView(button("$kind · ${item.getString("task")}\n${dateText(item.getLong("started"))} → ${dateText(item.getLong("ended"))}\n${durationText(item.getLong("ended")-item.getLong("started"))} · ${TaskTag.read(item).label()}") { edit(record.getString("ledgerId"),record,index) })
         }
         root.addView(button("返回账本明细") { showDetails(record.getString("ledgerId")) })
     }
     /** 下拉项与显示文字分离，已删除快照不会被误认为可供新任务使用的标签。 */
-    private fun tagChoice(initial: String, keepHistorical: Boolean = false, snapshots: Set<String> = emptySet(), updateMainSelection: Boolean = true): Spinner {
-        val names = store.entities("tag").map { it.getString("name") }.distinct().sorted()
-        val values = listOf("") + names + if (keepHistorical) (snapshots + initial).filter { it.isNotEmpty() && it !in names }.sorted() else emptyList()
+    private fun tagChoice(initial: TaskTag, keepHistorical: Boolean = false, snapshots: Set<TaskTag> = emptySet(), updateMainSelection: Boolean = false): Spinner {
+        val live = buildList {
+            add(TaskTag())
+            for (root in store.tagsIn()) {
+                val primary = root.getString("name"); add(TaskTag(primary))
+                for (child in store.tagsIn(root.getString("id"))) add(TaskTag(primary,child.getString("name")))
+            }
+        }.distinct()
+        val values = live + if (keepHistorical) (snapshots + initial).filter { it !in live } else emptyList()
         return Spinner(this).apply {
             tag = values
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, values.map {
-                if (it.isEmpty()) "无标签" else if (it !in names) "$it（已删除）" else it
+                when { it !in live -> "${it.label()}（已删除）"; it.child.isNotEmpty() -> "　${it.label()}"; else -> it.label() }
             })
             setSelection(values.indexOf(initial).coerceAtLeast(0))
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) { if (updateMainSelection && screen == "main" && store.active() == null) selectedTag = values[position] }
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    if (updateMainSelection && screen == "main" && parent === tagSpinner && store.active() == null) selectedTag = values[position]
+                }
                 override fun onNothingSelected(parent: AdapterView<*>?) = Unit
             }
         }
     }
     /** 读取的是标签原始值，不将“无标签”占位文字写入数据库。 */
     @Suppress("UNCHECKED_CAST")
-    private fun chosenTag(choice: Spinner): String = (choice.tag as List<String>)[choice.selectedItemPosition.coerceAtLeast(0)]
+    private fun chosenTag(choice: Spinner): TaskTag = (choice.tag as List<TaskTag>)[choice.selectedItemPosition.coerceAtLeast(0)]
+
+    /** 标签管理只拖动当前同级列表。载入时保留各项版本，远端变化后旧拖动会被拒绝。 */
+    private fun showTagManagement() {
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24,0,24,0) }
+        content.addView(label("长按名称后拖动，顺序会在同级内同步。", 14f))
+        val groups = Spinner(this); content.addView(groups)
+        val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }; content.addView(rows)
+        var parentId = ""
+        var groupIds = listOf("")
+        fun refreshMainTags() {
+            if (screen == "main" && store.active() == null) {
+                val draft = task.text.toString(); showMain(); task.setText(draft)
+            }
+            sync.request(true)
+        }
+        fun refreshGroups() {
+            val parents = store.tagsIn()
+            groupIds = listOf("") + parents.map { it.getString("id") }
+            groups.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
+                listOf("一级标签") + parents.map { "${it.getString("name")}的二级标签" })
+            groups.setSelection(groupIds.indexOf(parentId).coerceAtLeast(0))
+            parentId = groupIds[groups.selectedItemPosition.coerceAtLeast(0)]
+        }
+        fun draw() {
+            rows.removeAllViews()
+            val scope = parentId
+            val siblings = store.tagsIn(scope)
+            fun move(from: Int, to: Int) {
+                if (parentId != scope || from == to || from !in siblings.indices || to !in siblings.indices) return
+                safely {
+                    idle()
+                    val changed = siblings.toMutableList(); changed.add(to, changed.removeAt(from))
+                    store.reorderTags(scope,changed); refreshMainTags()
+                }
+                rows.post { draw() }
+            }
+            siblings.forEachIndexed { index, candidate ->
+                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                val title = label(candidate.getString("name")); row.addView(title,LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f))
+                if (index > 0) row.addView(button("↑") { move(index,index-1) }.apply { minWidth = 0; contentDescription = "上移${candidate.getString("name")}" })
+                if (index + 1 < siblings.size) row.addView(button("↓") { move(index,index+1) }.apply { minWidth = 0; contentDescription = "下移${candidate.getString("name")}" })
+                title.setOnLongClickListener { view ->
+                    siblings.size > 1 && view.startDragAndDrop(android.content.ClipData.newPlainText("标签",candidate.getString("id")), View.DragShadowBuilder(view), candidate, 0)
+                }
+                row.setOnDragListener { view, event ->
+                    val source = event.localState
+                    if (source !is JSONObject || siblings.none { it === source }) return@setOnDragListener false
+                    when (event.action) {
+                        DragEvent.ACTION_DRAG_ENTERED -> view.alpha = 0.6f
+                        DragEvent.ACTION_DRAG_EXITED, DragEvent.ACTION_DRAG_ENDED -> view.alpha = 1f
+                        DragEvent.ACTION_DROP -> { view.alpha = 1f; move(siblings.indexOf(source),index) }
+                    }
+                    true
+                }
+                row.addView(button("删除") {
+                    val message = if (scope.isEmpty()) "删除此一级标签及其下的二级候选？历史记录仍会保留名称。" else "删除此二级标签？历史记录仍会保留名称。"
+                    AlertDialog.Builder(this).setTitle("删除标签").setMessage(message).setNegativeButton("取消",null)
+                        .setPositiveButton("删除") { _,_ -> safely {
+                            idle(); store.deleteTagById(candidate.getString("id"),candidate.getString("version"))
+                            refreshGroups(); draw(); refreshMainTags()
+                        } }.create().present()
+                }); rows.addView(row)
+            }
+            rows.addView(button(if (scope.isEmpty()) "新增一级标签" else "新增二级标签") {
+                idle(); promptName("新增标签（最多 200 字）", "") {
+                    store.addTag(it,scope); refreshGroups(); draw(); refreshMainTags()
+                }
+            })
+        }
+        refreshGroups(); draw()
+        groups.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val next = groupIds.getOrNull(position) ?: return
+                if (next != parentId) { parentId = next; draw() }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+        AlertDialog.Builder(this).setTitle("管理标签").setView(ScrollView(this).apply { addView(content) })
+            .setNegativeButton("关闭",null).create().present()
+    }
     /** 显示按时间差重算；后台暂停回调只影响刷新，不会丢失开始时刻。 */
     private fun render() {
         val now = System.currentTimeMillis(); clock.text = dateText(now) + " · 北京时间"
@@ -470,7 +596,7 @@ class MainActivity : Activity() {
         root.addView(button("补记") { edit(ledgerId) })
         val records = store.entities("record").filter { it.getString("ledgerId") == ledgerId }.sortedByDescending { it.getLong("started") }
         if (records.isEmpty()) root.addView(label("这个账本还没有记录。"))
-        records.forEach { record -> root.addView(button(record.getString("task") + "\n" + dateText(record.getLong("started")) + " → " + dateText(record.getLong("ended")) + "\n" + durationText(focusDuration(record, record.getLong("ended"))) + "（有效时长）\n标签：" + record.optString("tag", "无标签")) {
+        records.forEach { record -> root.addView(button(record.getString("task") + "\n" + dateText(record.getLong("started")) + " → " + dateText(record.getLong("ended")) + "\n" + durationText(focusDuration(record, record.getLong("ended"))) + "（有效时长）\n标签：" + TaskTag.read(record).label()) {
             idle(); AlertDialog.Builder(this).setTitle(record.getString("task")).setItems(arrayOf("修改事项与标签", "查看分段", "删除任务")) { _, which -> safely {
                 if (which == 0) edit(ledgerId,record) else if (which == 1) showSegments(record) else AlertDialog.Builder(this).setTitle("删除记录").setMessage("确认删除整个任务及全部专注、分心区间？")
                     .setNegativeButton("取消", null).setPositiveButton("删除") { _, _ -> safely { idle(); store.deleteRecord(record.getString("id")); showDetails(ledgerId) } }.create().present()
@@ -496,7 +622,7 @@ class MainActivity : Activity() {
         idle(); store.liveLedger(ledgerId); val fields = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 0, 24, 0) }
         val display = if (record == null || segment < 0) record else segmentRecord(record,segment)
         val taskInput = EditText(this).apply { hint = "事项"; setText(display?.getString("task") ?: "") }; fields.addView(taskInput)
-        fields.addView(label("标签", 14f)); val recordTag = tagChoice(display?.optString("tag") ?: "", true); fields.addView(recordTag)
+        fields.addView(label("标签", 14f)); val recordTag = tagChoice(display?.let(TaskTag::read) ?: TaskTag(), true); fields.addView(recordTag)
         fun timeInput(title: String, value: Long): EditText { fields.addView(label(title, 14f)); return EditText(this).apply { setSingleLine(true); setText(dateText(value, true)); fields.addView(this) } }
         val begin = timeInput("开始（北京时间）", display?.getLong("started") ?: (System.currentTimeMillis() - 60000))
         val end = timeInput("结束（北京时间）", display?.getLong("ended") ?: System.currentTimeMillis())
@@ -505,8 +631,9 @@ class MainActivity : Activity() {
         dialog.setOnShowListener { dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { safely {
             idle(); val format = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss.SSS").withResolverStyle(ResolverStyle.STRICT)
             fun parse(input: EditText) = LocalDateTime.parse(input.text.toString(), format).toInstant(ZoneOffset.ofHours(8)).toEpochMilli()
-            if (segment >= 0) store.editSegment(record!!.getString("id"), segment, taskInput.text.toString(), chosenTag(recordTag), parse(begin), parse(end), record.getString("version"))
-            else store.edit(record?.getString("id"), ledgerId, taskInput.text.toString(), parse(begin), parse(end), record?.optString("version"), chosenTag(recordTag)); dialog.dismiss(); if (segment >= 0) showSegments(store.find("record", record!!.getString("id"))!!) else showDetails(ledgerId)
+            val tag = chosenTag(recordTag)
+            if (segment >= 0) store.editSegment(record!!.getString("id"), segment, taskInput.text.toString(), tag.primary, parse(begin), parse(end), record.getString("version"), tag.child)
+            else store.edit(record?.getString("id"), ledgerId, taskInput.text.toString(), parse(begin), parse(end), record?.optString("version"), tag.primary, tag.child); dialog.dismiss(); if (segment >= 0) showSegments(store.find("record", record!!.getString("id"))!!) else showDetails(ledgerId)
         } } }; dialog.present()
     }
     /** 冲突只读展示双方保留策略；完整导入版本也会随 JSON 备份导出。 */
@@ -520,12 +647,12 @@ class MainActivity : Activity() {
             val description = buildString {
                 append("版本 ${index+1}"); if (entity.getBoolean("deleted")) append(" · 删除状态，原内容仍保留"); append("\n")
                 if (content.getString("kind") in listOf("ledger", "tag")) append("名称：${entity.getString("name")}")
-                else { append(entity.getString("task")); append("\n标签：${entity.optString("tag", "无标签")}"); append("\n账本：${names[entity.getString("ledgerId")] ?: "已删除或未知账本"}")
+                else { append(entity.getString("task")); append("\n标签：${TaskTag.read(entity).label()}"); append("\n账本：${names[entity.getString("ledgerId")] ?: "已删除或未知账本"}")
                     append("\n开始：${dateText(entity.getLong("started"))}"); append(if (entity.isNull("ended")) "\n结束：此版本尚未结束（存档）" else "\n结束：${dateText(entity.getLong("ended"))}") }
             }
             val segments = if (!entity.has("segments")) "" else taskSegments(entity).mapIndexed { i, part ->
                 val row = segmentRecord(entity,i)
-                "\n${if (part.getString("kind") == "focus") "专注" else "分心"} · ${row.getString("task")} · ${dateText(row.getLong("started"))} → ${if (row.isNull("ended")) "尚未结束（存档）" else dateText(row.getLong("ended"))} · 标签：${row.optString("tag", "无标签")}" }.joinToString("")
+                "\n${if (part.getString("kind") == "focus") "专注" else "分心"} · ${row.getString("task")} · ${dateText(row.getLong("started"))} → ${if (row.isNull("ended")) "尚未结束（存档）" else dateText(row.getLong("ended"))} · 标签：${TaskTag.read(row).label()}" }.joinToString("")
             root.addView(label(description + segments, 16f).apply { setTextIsSelectable(true) })
         }
         root.addView(button("返回") { showMain() })
@@ -690,12 +817,12 @@ class MainActivity : Activity() {
                 report.delete(); val book=store.addLedger("表单旋转验收"); store.addTag("学习"); store.start(book,"原事项")
                 editorTestOriginal=store.active()!!; showMain(); editActive()
                 activeDraftName!!.setText("旋转前草稿"); val choice=activeDraftTag!!
-                @Suppress("UNCHECKED_CAST") val names=choice.tag as List<String>
-                choice.setSelection(names.indexOf("学习")); editorTestStage=1
+                @Suppress("UNCHECKED_CAST") val names=choice.tag as List<TaskTag>
+                choice.setSelection(names.indexOf(TaskTag("学习"))); editorTestStage=1
                 handler.postDelayed({ requestedOrientation = if (resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT) android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE else android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT },300)
             } else if (editorTestStage == 1) {
                 handler.postDelayed({ complete {
-                    check(activeEditor?.isShowing == true && activeDraftName!!.text.toString() == "旋转前草稿" && chosenTag(activeDraftTag!!) == "学习") { "旋转丢失草稿" }
+                    check(activeEditor?.isShowing == true && activeDraftName!!.text.toString() == "旋转前草稿" && chosenTag(activeDraftTag!!) == TaskTag("学习")) { "旋转丢失草稿" }
                     check(activeDraft!!.version == editorTestOriginal.getString("version")) { "旋转重置前置版本" }
                     var current=store.active()!!; store.editActiveMetadata(current.getString("id"),current.getString("version"),"另一设备更正","")
                     applySynchronizedChange()

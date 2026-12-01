@@ -2,6 +2,8 @@
 
 [项目首页](../README.md) · [文档导航](README.md) · [English guide](guide.en.md)
 
+本页以已发行的 1.0.0 为基准。当前开发版的开屏核对和二级标签见[开屏同步与两级标签](tag-and-startup-sync.md)。
+
 ## 安装与校验
 
 从[发布页](https://github.com/Chanisyu/Lyushi/releases/latest)下载对应安装包。Windows 完整解压并保留运行库与插件。Ubuntu 使用 `sudo apt install ./<文件名>.deb`，将 `<文件名>` 替换为实际下载文件名。Android 在系统文件管理器打开正式 APK。当前客户端界面为简体中文，主题可选择白天、黑夜或跟随系统。

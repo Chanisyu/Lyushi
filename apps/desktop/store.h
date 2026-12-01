@@ -37,24 +37,35 @@ public:
     void renameLedger(const QString &id, const QString &name, const QString &expectedVersion = {});
     void deleteLedger(const QString &id, const QString &expectedVersion = {});
     /** 标签采用名称的确定性身份跨端去重；删除保留任务历史快照。 */
-    QString addTag(const QString &name);
+    QString addTag(const QString &name, const QString &parentId = {});
     void deleteTag(const QString &name);
-    void start(const QString &ledgerId, const QString &task, const QString &tag = {});
+    /** 管理界面按固定编号提交，排序检查打开时的整个同级列表。 */
+    QList<QJsonObject> tagsIn(const QString &parentId = {}) const;
+    void deleteTagById(const QString &id, const QString &expectedVersion);
+    void reorderTags(const QString &parentId, const QList<QJsonObject> &ordered);
+    bool canUseTag(const QString &tag, const QString &childTag, const QJsonObject &original = {}) const;
+    void start(const QString &ledgerId, const QString &task, const QString &tag = {}, const QString &childTag = {});
     void finish(qint64 ended, const QString &expectedVersion = {});
     /** 仅修改当前阶段的事项与标签；编号和版本共同阻止过期表单覆盖或重启计时。 */
-    void editActiveMetadata(const QString &id, const QString &expectedVersion, const QString &task, const QString &tag);
+    void editActiveMetadata(const QString &id, const QString &expectedVersion, const QString &task, const QString &tag, const QString &childTag = {});
     /** 原子切换分心区间，严格校验发起操作时的任务版本。 */
-    void distract(const QString &task, const QString &tag, qint64 now, const QString &expectedVersion);
+    void distract(const QString &task, const QString &tag, qint64 now, const QString &expectedVersion, const QString &childTag = {});
     void resumeFocus(qint64 now, const QString &expectedVersion);
-    void editSegment(const QString &id, int index, const QString &task, const QString &tag, qint64 started, qint64 ended, const QString &expectedVersion);
-    void editRecord(const QString &id, const QString &ledgerId, const QString &task, qint64 started, qint64 ended, const QString &expectedVersion = {}, const QString &tag = {});
+    void editSegment(const QString &id, int index, const QString &task, const QString &tag, qint64 started, qint64 ended, const QString &expectedVersion, const QString &childTag = {});
+    void editRecord(const QString &id, const QString &ledgerId, const QString &task, qint64 started, qint64 ended, const QString &expectedVersion = {}, const QString &tag = {}, const QString &childTag = {});
     void deleteRecord(const QString &id);
     QJsonObject backup() const;
     QJsonObject importBackup(const QJsonObject &data);
     QString csv(const QString &ledgerId = {}) const;
     QJsonArray conflicts() const;
     bool hasConflicts() const;
-    QJsonObject syncRequest() const;
+    QJsonObject syncRequest(bool pullOnly = false) const;
+    /** 首次追赶只接收服务器版本；开屏后新增操作使用独立检查点，明确舍弃时可事务恢复。 */
+    void beginStartupReview();
+    bool hasStartupReview() const;
+    bool completeStartupReview(bool keepConflicts);
+    QJsonArray startupConflicts() const;
+    void discardStartupConflicts(const QJsonArray &confirmed);
     bool acceptSync(const QJsonObject &response, const QJsonArray &sent);
     int pendingCount() const;
     // 饮水与时间账本共用账户存储，独立提交和同步，计时期间可用。
@@ -75,6 +86,10 @@ void ensure(bool condition, const QString &message);
 /** 校验不含活动状态的普通记录，拒绝非整数、反向或超范围时间。 */
 void validateRecord(const QJsonObject &record, bool allowRunning = false);
 void validateLedger(const QJsonObject &ledger);
+void validateTag(const QJsonObject &tag);
+/** 保存与展示均使用两级独立快照，分隔符只出现在界面内。 */
+void setTaskTag(QJsonObject &record, const QString &tag, const QString &childTag);
+QString displayTaskTag(const QJsonObject &record);
 
 /** 主任务分段读取与有效时长计算，不修改数据库。 */
 QJsonArray taskSegments(const QJsonObject &record);

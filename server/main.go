@@ -138,8 +138,21 @@ func validate(op Operation) error {
 		if !text(e["name"], 1, 200) {
 			return errors.New("invalid ledger name")
 		}
+		if op.Kind == "tag" {
+			allowed["parentId"], allowed["position"] = true, true
+			// 旧版本没有父编号和位置，原业务实体以一级标签的身份继续参与同步。
+			if parent, exists := e["parentId"]; exists && (!text(parent, 1, 128) || strings.HasPrefix(parent.(string), "sub-") || tagEntityID(e["name"].(string), parent.(string)) != op.EntityID) {
+				return errors.New("invalid tag parent")
+			}
+			if value, exists := e["position"]; exists {
+				position, ok := number(value)
+				if !ok || position < 1 || position > 9007199254740991 {
+					return errors.New("invalid tag position")
+				}
+			}
+		}
 	case "record":
-		for _, key := range []string{"task", "ledgerId", "started", "ended", "tag", "segments"} {
+		for _, key := range []string{"task", "ledgerId", "started", "ended", "tag", "childTag", "segments"} {
 			allowed[key] = true
 		}
 		if !text(e["task"], 1, 10000) || !text(e["ledgerId"], 1, 128) {
@@ -148,6 +161,9 @@ func validate(op Operation) error {
 		// 标签是任务发生时的名称快照；删除候选标签不会改写历史任务。
 		if tag, exists := e["tag"]; exists && !text(tag, 1, 200) {
 			return errors.New("invalid record tag")
+		}
+		if child, exists := e["childTag"]; exists && (!text(e["tag"], 1, 200) || !text(child, 1, 200)) {
+			return errors.New("invalid child tag snapshot")
 		}
 		start, ok := number(e["started"])
 		if !ok || start < 0 || start >= 253402271999000 {

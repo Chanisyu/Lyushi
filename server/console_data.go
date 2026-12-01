@@ -13,22 +13,25 @@ import (
 
 // WebCommand 使用明确字段，拒绝未知权限或数据库路径参数；目标账户另行执行权限检查。
 type WebCommand struct {
-	Action       string         `json:"action"`
-	UserID       string         `json:"userId"`
-	ID           string         `json:"id"`
-	Kind         string         `json:"kind"`
-	Expected     string         `json:"expectedVersion"`
-	Name         string         `json:"name"`
-	Label        string         `json:"label"`
-	Username     string         `json:"username"`
-	DisplayName  string         `json:"displayName"`
-	Confirmation string         `json:"confirmation"`
-	OldPassword  string         `json:"oldPassword"`
-	Password     string         `json:"password"`
-	Enabled      *bool          `json:"enabled"`
-	Entity       map[string]any `json:"entity"`
-	Backup       map[string]any `json:"backup"`
-	Water        *waterCommand  `json:"water"`
+	Action         string         `json:"action"`
+	UserID         string         `json:"userId"`
+	ID             string         `json:"id"`
+	Kind           string         `json:"kind"`
+	Expected       string         `json:"expectedVersion"`
+	Name           string         `json:"name"`
+	Label          string         `json:"label"`
+	Username       string         `json:"username"`
+	DisplayName    string         `json:"displayName"`
+	Confirmation   string         `json:"confirmation"`
+	OldPassword    string         `json:"oldPassword"`
+	Password       string         `json:"password"`
+	Enabled        *bool          `json:"enabled"`
+	Entity         map[string]any `json:"entity"`
+	Backup         map[string]any `json:"backup"`
+	Water          *waterCommand  `json:"water"`
+	ParentID       string         `json:"parentId"`
+	TagOrder       []tagRevision  `json:"tagOrder"`
+	ReviewVersions []string       `json:"reviewVersions"`
 }
 
 // 只读列表确定一个展示分支，其他分支仍可在冲突页查看，绝不按时间戳强行覆盖。
@@ -128,7 +131,27 @@ func (s *Service) prepare(kind string, e map[string]any, expected string, remove
 		id = randomID()
 		if kind == "tag" {
 			name, _ := copy["name"].(string)
-			id = tokenHash(strings.TrimSpace(name))
+			name = strings.TrimSpace(name)
+			copy["name"] = name
+			parent, _ := copy["parentId"].(string)
+			if parent != "" {
+				// 只有仍存在的一级候选可以挂接新标签。历史快照不参与这项限制。
+				tags, err := s.current("tag", false)
+				if err != nil {
+					return Operation{}, err
+				}
+				found := false
+				for _, root := range tagSiblings(tags, "") {
+					if root["id"] == parent {
+						found = true
+						break
+					}
+				}
+				if !found {
+					return Operation{}, errors.New("一级标签已被删除，请刷新")
+				}
+			}
+			id = tagEntityID(name, parent)
 		}
 		copy["id"] = id
 	}
@@ -297,7 +320,21 @@ func (s *Service) webState(w http.ResponseWriter, r *http.Request, u User) {
 		end = total
 	}
 	active, _ := store.hasActive("")
-	jsonReply(w, 200, map[string]any{"user": u, "items": filtered[start:end], "total": total, "page": pageNumber(r), "ledgers": ledgers, "tags": tags, "devices": devices, "hasActive": active})
+	result := map[string]any{"user": u, "items": filtered[start:end], "total": total, "page": pageNumber(r), "ledgers": ledgers, "tags": tags, "devices": devices, "hasActive": active}
+	if kind == "conflict" {
+		groups, err := store.reviewGroups()
+		if err != nil {
+			apiError(w, 500, "读取冲突失败")
+			return
+		}
+		records, orphans, err := store.reviewItems()
+		if err != nil {
+			apiError(w, 500, "读取冲突失败")
+			return
+		}
+		result["reviewGroups"], result["activeReviews"], result["orphanReviews"] = groups, records, orphans
+	}
+	jsonReply(w, 200, result)
 }
 func (s *Service) webUsers(w http.ResponseWriter) {
 	rows, err := s.db.Query(`SELECT id FROM users ORDER BY role,username`)
@@ -470,6 +507,18 @@ func (s *Service) webAction(actor, target User, c WebCommand, r *http.Request) (
 		return nil, err
 	}
 	switch c.Action {
+	case "order_tags":
+		if err := store.orderTags(actor.ID, c.ParentID, c.TagOrder); err != nil {
+			return nil, err
+		}
+		s.audit(actor.ID, target.ID, c.Action, c.ParentID)
+		return ok, nil
+	case "review_version", "review_active", "review_orphan":
+		if err := store.resolveReview(actor.ID, c); err != nil {
+			return nil, err
+		}
+		s.audit(actor.ID, target.ID, c.Action, c.ID)
+		return ok, nil
 	case "save":
 		if c.Entity == nil {
 			return nil, errors.New("缺少业务内容")
@@ -505,6 +554,20 @@ func (s *Service) webAction(actor, target User, c WebCommand, r *http.Request) (
 			return nil, errors.New("删除确认内容不一致")
 		}
 		ops := []Operation{}
+		if c.Kind == "tag" && entity["parentId"] == nil {
+			// 移除一级候选时一起移除已知子级；任务历史中的名称快照继续保留。
+			tags, err := store.current("tag", false)
+			if err != nil {
+				return nil, err
+			}
+			for _, child := range tagSiblings(tags, c.ID) {
+				op, err := store.prepare("tag", child, child["version"].(string), true)
+				if err != nil {
+					return nil, err
+				}
+				ops = append(ops, op)
+			}
+		}
 		if c.Kind == "ledger" {
 			active, err := store.hasActive(c.ID)
 			if err != nil {

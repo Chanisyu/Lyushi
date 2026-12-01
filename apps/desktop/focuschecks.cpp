@@ -40,7 +40,7 @@ void focusSelfTest(const QString &directory)
         for (int i=0;i<18;++i) { QJsonObject part{{"kind",i%2 ? "distraction" : "focus"},{"started",start+i*1000},{"ended",start+(i+1)*1000}}; if (i%2) part["task"] = QString(10000,'&'); largeParts.append(part); }
         large["segments"] = largeParts; large["ended"] = start+18000;
         rejects([&] { validateRecord(large); });
-        const auto backup = store.backup(); ensure(backup["formatVersion"] == 3, "wrong backup version");
+        const auto backup = store.backup(); ensure(backup["formatVersion"] == 4, "wrong backup version");
         Store restored(QDir(directory).filePath("focus-restored")); restored.importBackup(backup);
         ensure(restored.importBackup(backup)["added"].toInt() == 0 && taskSegments(restored.entities("record")[0].toObject()).size() == 3, "backup lost segments");
         const auto csv = restored.csv(); ensure(csv.count("\r\n") == 4 && csv.contains("分心") && csv.contains("区间序号"), "CSV double counted aggregate");

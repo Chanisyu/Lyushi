@@ -4,6 +4,7 @@
 
 - [客户端使用指南](usage.md)涵盖安装校验、开始和结束记录、同步、Android 预览版迁移及故障排查。
 - [分心与任务恢复](distraction-and-resume.md)、[计时中编辑](active-task-editing.md)和[饮水记录](water-tracking.md)说明具体操作与数据规则。
+- [开屏同步与两级标签](tag-and-startup-sync.md)说明未发布版本的操作与升级要求。
 
 ## 自托管
 

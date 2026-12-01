@@ -38,16 +38,20 @@ internal fun queueArchive(db: SQLiteDatabase, content: JSONObject) {
     val version = UUID.randomUUID().toString()
     val entity = JSONObject().put("id",hash).put("version",version).put("revision",1).put("deleted",false).put("content",wrapped)
     db.insertOrThrow("outbox",null,ContentValues().apply { put("id",version);put("kind","archive");put("entity_id",hash);put("payload",canonical(JSONObject().put("parents",JSONArray()).put("entity",entity))) })
+    // 本期导入形成的档案也随其他本机内容等待首同步核对结束。
+    db.execSQL("INSERT INTO startup_ops(operation) SELECT ? WHERE EXISTS(SELECT 1 FROM sync_meta WHERE key='startupReview')",arrayOf(version))
 }
 
 /** 请求批次保持数据库原始操作身份；外部文件和网络均不能直接改写队列内容。 */
-internal fun Store.syncRequest(): JSONObject {
+internal fun Store.syncRequest(pullOnly: Boolean = false): JSONObject {
     val result = JSONObject().put("serverId", "").put("cursor", 0)
     readableDatabase.rawQuery("SELECT key,value FROM sync_meta WHERE key IN ('serverId','cursor')", null).use { cursor -> while (cursor.moveToNext()) {
         val key = cursor.getString(0); result.put(key, if (key == "cursor") cursor.getString(1).toLong() else cursor.getString(1))
     } }
     val operations = JSONArray(); var bytes = 0
-    readableDatabase.rawQuery("SELECT id,kind,entity_id,payload FROM outbox ORDER BY rowid LIMIT 50", null).use { cursor -> while (cursor.moveToNext()) {
+    if (pullOnly) return result.put("operations",operations)
+    // 首同步核对中标记的操作不会被任何普通请求提前读取和上传。
+    readableDatabase.rawQuery("SELECT id,kind,entity_id,payload FROM outbox WHERE NOT EXISTS(SELECT 1 FROM startup_ops WHERE operation=outbox.id) ORDER BY rowid LIMIT 50", null).use { cursor -> while (cursor.moveToNext()) {
         val payload = JSONObject(cursor.getString(3)); val operation = JSONObject().put("id", cursor.getString(0)).put("kind", cursor.getString(1)).put("entityId", cursor.getString(2))
             .put("parents", payload.getJSONArray("parents")).put("entity", payload.getJSONObject("entity"))
         val size = canonical(operation).toByteArray(Charsets.UTF_8).size + 1
@@ -90,7 +94,7 @@ private fun Store.acceptSyncTransaction(response: JSONObject, sent: JSONArray): 
                 val content = entity.getJSONObject("content"); val originalKind = content.getString("kind"); val original = content.getJSONObject("entity")
                 check(originalKind in listOf("ledger","record","tag") && original.getString("id").isNotEmpty()) { "同步档案类型无效" }
                 // 归档标签与任务同样校验，防止导入内容经网络绕过字段和长度限制。
-                if (originalKind == "record") validateRecord(original, true) else validateLedger(original)
+                when (originalKind) { "record" -> validateRecord(original,true); "tag" -> validateTag(original); else -> validateLedger(original) }
                 content.put("archived",true)
                 db.insertWithOnConflict("conflicts",null,ContentValues().apply { put("id",id);put("kind",originalKind);put("entity_id",original.getString("id"));put("payload",canonical(content)) },SQLiteDatabase.CONFLICT_IGNORE)
             } else if (kind == "record") {
@@ -98,7 +102,7 @@ private fun Store.acceptSyncTransaction(response: JSONObject, sent: JSONArray): 
                 check(entity.get("task") is String && entity.getString("task").isNotBlank() && entity.getString("task").length <= 10000 && entity.getString("ledgerId").isNotEmpty()) { "同步事项无效" }
                 check(entity.get("started") is Number && entity.getLong("started") >= 0 && entity.getLong("started") < 253402271999000L && entity.has("ended"))
                 if (!entity.isNull("ended")) check(entity.get("ended") is Number && entity.getLong("ended") >= entity.getLong("started") && entity.getLong("ended") < 253402271999000L)
-            } else validateLedger(entity)
+            } else if (kind == "tag") validateTag(entity) else validateLedger(entity)
             db.delete("sync_awaiting", "version=?", arrayOf(entity.getString("version")))
             db.insertOrThrow("sync_heads", null, ContentValues().apply { put("kind", kind); put("id", id); put("version", entity.getString("version")); put("payload", canonical(entity)) })
             if (heads.size > 1 && kind != "archive") {
@@ -115,7 +119,8 @@ private fun Store.acceptSyncTransaction(response: JSONObject, sent: JSONArray): 
         if (!pending) {
             val heads = db.rawQuery("SELECT payload FROM sync_heads WHERE kind=? AND id=? ORDER BY version", arrayOf(kind,id)).use { rows -> buildList { while (rows.moveToNext()) add(JSONObject(rows.getString(0))) } }
             val current = find(kind,id)
-            fun priority(entity: JSONObject) = (if (kind == "tag" && entity.getBoolean("deleted")) 16 else 0) + (if (!entity.getBoolean("deleted")) 4 else 0) + (if (kind == "record" && entity.isNull("ended")) 8 else 0) + (if (entity.optString("version") == current?.optString("version")) 1 else 0)
+            // 标签版本顺序由服务器稳定提供。去掉本机优先，避免多个客户端对同一并发排序使用不同结果。
+            fun priority(entity: JSONObject) = (if (kind == "tag" && entity.getBoolean("deleted")) 16 else 0) + (if (!entity.getBoolean("deleted")) 4 else 0) + (if (kind == "record" && entity.isNull("ended")) 8 else 0) + (if (kind != "tag" && entity.optString("version") == current?.optString("version")) 1 else 0)
             val chosen = heads.maxBy { priority(it) }
             if (canonical(chosen) != canonical(current)) { changed = true; db.insertWithOnConflict("entities", null, ContentValues().apply { put("kind",kind); put("id",id); put("payload",canonical(chosen)) }, SQLiteDatabase.CONFLICT_REPLACE).also { check(it != -1L) } }
         }

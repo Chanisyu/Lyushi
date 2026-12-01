@@ -43,7 +43,7 @@ internal fun runFocusChecks(context: Context) {
         val large = JSONObject(record.toString()).put("ended",start+18000)
         large.put("segments",JSONArray((0 until 18).map { i -> JSONObject().put("kind",if (i%2 == 0) "focus" else "distraction").put("started",start+i*1000).put("ended",start+(i+1)*1000).apply { if (i%2 == 1) put("task","&".repeat(10000)) } }))
         rejects { store.validateRecord(large) }
-        val backup = store.backup(); check(backup.getInt("formatVersion") == 3)
+        val backup = store.backup(); check(backup.getInt("formatVersion") == 4)
         // 输出仅含独立验收记录的备份，供桌面端验证格式 3 双向互操作。
         java.io.File(context.filesDir,"focus-test-backup.json").writeText(backup.toString(2),Charsets.UTF_8)
         Store(context,"focus-restore.sqlite").use { restored ->

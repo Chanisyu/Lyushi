@@ -24,6 +24,6 @@ internal fun segmentRecord(record: JSONObject, index: Int): JSONObject {
     val part = taskSegments(record)[index]
     return JSONObject(record.toString()).apply {
         remove("segments"); put("started", part.get("started")); put("ended", part.get("ended"))
-        if (part.getString("kind") == "distraction") { put("task", part.get("task")); remove("tag"); if (part.has("tag")) put("tag", part.get("tag")) }
+        if (part.getString("kind") == "distraction") { put("task", part.get("task")); TaskTag.read(part).write(this) }
     }
 }

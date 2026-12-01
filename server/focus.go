@@ -34,7 +34,7 @@ func validateFocusSegments(record map[string]any) error {
 			return errors.New("invalid segment order")
 		}
 		for key := range part {
-			if key != "kind" && key != "started" && key != "ended" && !(kind == "distraction" && (key == "task" || key == "tag")) {
+			if key != "kind" && key != "started" && key != "ended" && !(kind == "distraction" && (key == "task" || key == "tag" || key == "childTag")) {
 				return errors.New("unknown segment field")
 			}
 		}
@@ -47,9 +47,12 @@ func validateFocusSegments(record map[string]any) error {
 		copy["started"], copy["ended"] = part["started"], part["ended"]
 		if kind == "distraction" {
 			copy["task"] = part["task"]
-			delete(copy, "tag")
-			if tag, exists := part["tag"]; exists {
-				copy["tag"] = tag
+			// 分心使用自己的两级快照，缺少子标签时不继承原任务的子级。
+			for _, key := range []string{"tag", "childTag"} {
+				delete(copy, key)
+				if tag, exists := part[key]; exists {
+					copy[key] = tag
+				}
 			}
 		}
 		if part["ended"] == nil && (index != len(parts)-1 || record["ended"] != nil) {

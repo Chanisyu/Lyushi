@@ -25,18 +25,22 @@ void Store::queueArchive(const QJsonObject &content)
     const QJsonObject entity{{"id", hash}, {"version", version}, {"revision", 1}, {"deleted", false}, {"content", wrapped}};
     QSqlQuery query(db); query.prepare("INSERT INTO outbox(id,kind,entity_id,payload) VALUES(?,'archive',?,?)");
     query.addBindValue(version); query.addBindValue(hash); query.addBindValue(QJsonDocument(QJsonObject{{"parents", QJsonArray{}}, {"entity", entity}}).toJson(QJsonDocument::Compact)); run(query);
+    // 本期导入形成的档案也随其余本机内容等待首同步结束。
+    query.prepare("INSERT INTO startup_ops(operation) SELECT ? WHERE EXISTS(SELECT 1 FROM sync_meta WHERE key='startupReview')"); query.addBindValue(version); run(query);
 }
 
 int Store::pendingCount() const
 {
     QSqlQuery query(db); ensure(query.exec("SELECT COUNT(*) FROM outbox"), query.lastError().text()); ensure(query.next(), "cannot count operations"); return query.value(0).toInt();
 }
-QJsonObject Store::syncRequest() const
+QJsonObject Store::syncRequest(bool pullOnly) const
 {
     QJsonObject result{{"serverId", ""}, {"cursor", 0}}; QSqlQuery query(db);
     ensure(query.exec("SELECT key,value FROM sync_meta WHERE key IN ('serverId','cursor')"), query.lastError().text());
     while (query.next()) result[query.value(0).toString()] = query.value(0).toString() == "cursor" ? QJsonValue(query.value(1).toLongLong()) : QJsonValue(query.value(1).toString());
-    ensure(query.exec("SELECT id,kind,entity_id,payload FROM outbox ORDER BY rowid LIMIT 50"), query.lastError().text());
+    if (pullOnly) { result["operations"] = QJsonArray{}; return result; }
+    // 仍在开屏核对的业务版本不得通过普通批次送出，检查与开启窗口的顺序无关。
+    ensure(query.exec("SELECT id,kind,entity_id,payload FROM outbox WHERE NOT EXISTS(SELECT 1 FROM startup_ops WHERE operation=outbox.id) ORDER BY rowid LIMIT 50"), query.lastError().text());
     QJsonArray operations; qint64 bytes = 0;
     while (query.next()) {
         const auto payload = QJsonDocument::fromJson(query.value(3).toByteArray()).object();
@@ -93,12 +97,12 @@ bool Store::acceptSync(const QJsonObject &response, const QJsonArray &sent)
                 if (kind == "archive") {
                     auto content = entity["content"].toObject(); const auto original = content["entity"].toObject(); const auto originalKind = content["kind"].toString();
                     ensure(originalKind == "ledger" || originalKind == "record" || originalKind == "tag", QStringLiteral("同步档案类型无效"));
-                    if (originalKind == "record") validateRecord(original, true); else validateLedger(original);
+                    if (originalKind == "record") validateRecord(original, true); else if (originalKind == "tag") validateTag(original); else validateLedger(original);
                     content["archived"] = true;
                     query.prepare("INSERT OR IGNORE INTO conflicts(id,kind,entity_id,payload) VALUES(?,?,?,?)"); query.addBindValue(id); query.addBindValue(originalKind); query.addBindValue(original["id"].toString()); query.addBindValue(QJsonDocument(content).toJson(QJsonDocument::Compact)); run(query);
                 }
                 else if (kind == "record") { validateRecord(entity, true); }
-                else validateLedger(entity);
+                else if (kind == "tag") validateTag(entity); else validateLedger(entity);
                 query.prepare("INSERT INTO sync_heads(kind,id,version,payload) VALUES(?,?,?,?)"); query.addBindValue(kind); query.addBindValue(id); query.addBindValue(entity["version"].toString()); query.addBindValue(QJsonDocument(entity).toJson(QJsonDocument::Compact)); run(query);
                 if (heads.size() > 1 && kind != "archive") preserveRemote(kind, entity);
             }
@@ -111,7 +115,8 @@ bool Store::acceptSync(const QJsonObject &response, const QJsonArray &sent)
             query.prepare("SELECT payload FROM sync_heads WHERE kind=? AND id=? ORDER BY version"); query.addBindValue(kind); query.addBindValue(id); run(query);
             QJsonArray heads; while (query.next()) heads.append(QJsonDocument::fromJson(query.value(0).toByteArray()).object());
             const auto current = find(kind, id); QJsonObject chosen;
-            auto priority = [&](const QJsonObject &entity) { return (kind == "tag" && entity["deleted"].toBool() ? 16 : 0) + (!entity["deleted"].toBool() ? 4 : 0) + (kind == "record" && entity["ended"].isNull() ? 8 : 0) + (entity["version"] == current["version"] ? 1 : 0); };
+            // 标签并发保留候选版本，展示统一取稳定版本，避免各设备沿用本机顺序而发散。
+            auto priority = [&](const QJsonObject &entity) { return (kind == "tag" && entity["deleted"].toBool() ? 16 : 0) + (!entity["deleted"].toBool() ? 4 : 0) + (kind == "record" && entity["ended"].isNull() ? 8 : 0) + (kind != "tag" && entity["version"] == current["version"] ? 1 : 0); };
             for (const auto &head : heads) if (chosen.isEmpty() || priority(head.toObject()) > priority(chosen)) chosen = head.toObject();
             if (chosen != current) { changed = true; query.prepare("INSERT OR REPLACE INTO entities(kind,id,payload) VALUES(?,?,?)"); query.addBindValue(kind); query.addBindValue(id); query.addBindValue(QJsonDocument(chosen).toJson(QJsonDocument::Compact)); run(query); }
         }

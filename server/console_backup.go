@@ -40,7 +40,7 @@ func (s *Service) conflictContents() ([]map[string]any, error) {
 	return result, rows.Err()
 }
 func (s *Service) exportWeb() (map[string]any, error) {
-	backup := map[string]any{"format": "lyushi.backup", "formatVersion": 3}
+	backup := map[string]any{"format": "lyushi.backup", "formatVersion": 4}
 	for _, kind := range []string{"ledger", "record", "tag"} {
 		items, err := s.current(kind, true)
 		if err != nil {
@@ -86,7 +86,7 @@ func (s *Service) webExport(w http.ResponseWriter, r *http.Request, u User) {
 		fmt.Fprint(w, "\uFEFF")
 		writer := csv.NewWriter(w)
 		writer.UseCRLF = true
-		writer.Write([]string{"账本", "事项", "开始（北京时间）", "结束（北京时间）", "时长（秒）", "记录编号", "标签", "区间序号", "区间类型"})
+		writer.Write([]string{"账本", "事项", "开始（北京时间）", "结束（北京时间）", "时长（秒）", "记录编号", "标签", "区间序号", "区间类型", "二级标签"})
 		date := func(v any) string {
 			n, _ := number(v)
 			return time.UnixMilli(n).In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04:05.000")
@@ -104,15 +104,17 @@ func (s *Service) webExport(w http.ResponseWriter, r *http.Request, u User) {
 				part := value.(map[string]any)
 				task, _ := record["task"].(string)
 				tag, _ := record["tag"].(string)
+				childTag, _ := record["childTag"].(string)
 				kind := "专注"
 				if part["kind"] == "distraction" {
 					task, _ = part["task"].(string)
 					tag, _ = part["tag"].(string)
+					childTag, _ = part["childTag"].(string)
 					kind = "分心"
 				}
 				start, _ := number(part["started"])
 				end, _ := number(part["ended"])
-				row := []string{names[book], task, date(part["started"]), date(part["ended"]), fmt.Sprintf("%.3f", float64(end-start)/1000), record["id"].(string), tag, fmt.Sprint(i + 1), kind}
+				row := []string{names[book], task, date(part["started"]), date(part["ended"]), fmt.Sprintf("%.3f", float64(end-start)/1000), record["id"].(string), tag, fmt.Sprint(i + 1), kind, childTag}
 				for j, text := range row {
 					if text != "" && strings.ContainsRune("=+-@\t\r", rune(text[0])) {
 						row[j] = "'" + text
@@ -144,7 +146,7 @@ func (s *Service) importWeb(actor string, backup map[string]any) (map[string]int
 		return nil, errors.New("无效备份格式")
 	}
 	version, ok := number(backup["formatVersion"])
-	if !ok || version < 1 || version > 3 {
+	if !ok || version < 1 || version > 4 {
 		return nil, errors.New("不支持的备份版本")
 	}
 	ledgerIDs := map[string]bool{}

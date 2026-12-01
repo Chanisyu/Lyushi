@@ -56,7 +56,7 @@ internal class Store(context: Context, name: String = "lyushi.sqlite") : SQLiteO
         check(oldVersion == 1 && newVersion == 2) { "不支持的数据库升级" }; initializeSync(db, true)
     }
     /** 饮水仅增加独立表，原版本仍能读取本机时间账本。 */
-    override fun onOpen(db: SQLiteDatabase) { super.onOpen(db); initializeWater(db) }
+    override fun onOpen(db: SQLiteDatabase) { super.onOpen(db); initializeWater(db); initializeStartupReview(db) }
     /** 数据库事务提交失败时抛错，结束事务会回滚未标记成功的全部修改。 */
     internal fun <T> transaction(action: () -> T): T {
         val db = writableDatabase
@@ -73,7 +73,11 @@ internal class Store(context: Context, name: String = "lyushi.sqlite") : SQLiteO
     /** 只能由修改事务调用，防止记录已经保存却丢失对应待上传操作。 */
     private fun save(kind: String, entity: JSONObject) {
         val previous = find(kind, entity.getString("id"))
+        // 第一次修改的业务快照与本次操作一并提交；关机或退出后仍能安全舍弃未发出的版本。
+        writableDatabase.execSQL("INSERT OR IGNORE INTO startup_before(kind,id,payload) SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM sync_meta WHERE key='startupReview')",
+            arrayOf(kind,entity.getString("id"),canonical(previous)))
         val operation = UUID.randomUUID().toString()
+        writableDatabase.execSQL("INSERT INTO startup_ops(operation) SELECT ? WHERE EXISTS(SELECT 1 FROM sync_meta WHERE key='startupReview')",arrayOf(operation))
         val parents = JSONArray(); previous?.optString("version")?.takeIf { it.isNotEmpty() }?.let { parents.put(it) }
         if (entity.getBoolean("deleted")) readableDatabase.rawQuery("SELECT version FROM sync_heads WHERE kind=? AND id=?", arrayOf(kind,entity.getString("id"))).use { cursor ->
             while (cursor.moveToNext()) { val version = cursor.getString(0); if ((0 until parents.length()).none { parents.getString(it) == version }) parents.put(version) }
@@ -114,32 +118,82 @@ internal class Store(context: Context, name: String = "lyushi.sqlite") : SQLiteO
         save("ledger", ledger.put("deleted", true))
     }
     /** 与桌面端按修剪后名称的 UTF-8 字节生成相同身份，防止多端同名标签重复。 */
-    fun addTag(name: String): String = transaction {
-        idle(); val text = name.trim(); check(text.isNotEmpty() && text.length <= 200) { "请输入不超过 200 字的标签" }
-        val id = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    fun addTag(name: String, parentId: String = ""): String = transaction {
+        idle(); val text = name.trimTagName(); check(text.isNotEmpty() && text.length <= 200) { "请输入不超过 200 字的标签" }
+        if (parentId.isNotEmpty()) checkTagParent(parentId)
+        val id = tagIdentity(text, parentId)
         val previous = find("tag", id)
-        if (previous == null || previous.getBoolean("deleted")) save("tag", JSONObject().put("id", id).put("name", text).put("deleted", false).put("revision", 1))
+        if (previous == null || previous.getBoolean("deleted")) {
+            val next = JSONObject().put("id", id).put("name", text).put("deleted", false).put("revision", 1)
+            if (parentId.isNotEmpty()) next.put("parentId", parentId)
+            save("tag", next)
+        }
         text
     }
     /** 删除只影响候选列表；记录中的历史标签快照保持不变。 */
     fun deleteTag(name: String) = transaction {
-        idle(); val matches = entities("tag").filter { it.getString("name") == name }
+        idle(); val matches = tagsIn().filter { it.getString("name") == name }
         check(matches.isNotEmpty()) { "标签已被删除，请重新选择" }
-        matches.forEach { save("tag", it.put("deleted", true)) }
+        matches.forEach(::deleteTagCandidate)
     }
-    fun start(ledgerId: String, task: String, tag: String = "") = transaction {
+    private fun checkTagParent(parentId: String) {
+        val parent = find("tag", parentId)
+        check(parent != null && !parent.getBoolean("deleted") && !parent.has("parentId") && !parentId.startsWith("sub-")) { "请选择仍存在的一级标签" }
+    }
+
+    /** 排序仅应用到同级，缺少位置字段的旧标签保持名称顺序。 */
+    fun tagsIn(parentId: String = ""): List<JSONObject> = entities("tag").filter { it.optString("parentId") == parentId }
+        .sortedWith(compareBy({ it.optLong("position", 9007199254740992L) }, { it.getString("name") }, { it.getString("id") }))
+
+    private fun deleteTagCandidate(tag: JSONObject) {
+        if (!tag.has("parentId")) tagsIn(tag.getString("id")).forEach { save("tag", it.put("deleted", true)) }
+        save("tag", tag.put("deleted", true))
+    }
+
+    /** 删除绑定原编号及版本，一次提交已知的子级候选，历史快照保留。 */
+    fun deleteTagById(id: String, version: String) = transaction {
+        idle(); val tag = find("tag", id)
+        check(tag != null && !tag.getBoolean("deleted") && tag.getString("version") == version) { "标签已变化，请重新打开管理列表" }
+        deleteTagCandidate(tag)
+    }
+
+    /** 按版本核对完整同级列表，丢弃过期拖动，防止覆盖远端增删或改序。 */
+    fun reorderTags(parentId: String, order: List<JSONObject>) = transaction {
+        idle(); if (parentId.isNotEmpty()) checkTagParent(parentId)
+        val current = tagsIn(parentId)
+        val remaining = current.associateBy { it.getString("id") }.toMutableMap()
+        check(order.size == current.size) { "本组标签已变化，请重新打开管理列表" }
+        val reordered = order.map { candidate ->
+            val known = remaining.remove(candidate.getString("id"))
+            check(known != null && known.optString("version") == candidate.optString("version")) { "本组标签已变化，请重新打开管理列表" }
+            known
+        }
+        if (current != reordered) reordered.forEachIndexed { index, tag ->
+            if (tag.optInt("position") != index + 1) save("tag",tag.put("position",index + 1))
+        }
+    }
+
+    fun canUseTag(tag: TaskTag, original: JSONObject? = null): Boolean {
+        if (tag.primary.isEmpty()) return tag.child.isEmpty()
+        if (original != null && TaskTag.read(original) == tag) return true
+        return tagsIn().any { root -> root.getString("name") == tag.primary &&
+            (tag.child.isEmpty() || tagsIn(root.getString("id")).any { it.getString("name") == tag.child }) }
+    }
+
+    fun start(ledgerId: String, task: String, tag: String = "", childTag: String = "") = transaction {
         idle(); val ledger = checkNotNull(find("ledger", ledgerId)) { "请先选择账本" }; check(!ledger.getBoolean("deleted"))
         check(task.isNotBlank() && task.length <= 10000) { "请输入不超过一万字的事项" }
-        check(tag.isEmpty() || entities("tag").any { it.getString("name") == tag }) { "标签已被删除，请重新选择" }
+        val selection = TaskTag(tag,childTag)
+        check(canUseTag(selection)) { "标签已被删除，请重新选择" }
         val record = JSONObject().put("id", UUID.randomUUID().toString()).put("ledgerId", ledgerId).put("task", task.trim())
             .put("started", System.currentTimeMillis()).put("ended", JSONObject.NULL).put("deleted", false).put("revision", 1)
-        if (tag.isNotEmpty()) record.put("tag", tag)
+        selection.write(record)
         save("record", record)
     }
     /** 点击后只执行已展示的动作。各写入事务自行核对空闲状态或活动记录的编号、版本。 */
-    fun applyTimerAction(action: TimerAction, ledgerId: String, task: String, tag: String) {
+    fun applyTimerAction(action: TimerAction, ledgerId: String, task: String, tag: String, childTag: String = "") {
         when (action) {
-            TimerAction.Start -> start(ledgerId, task, tag)
+            TimerAction.Start -> start(ledgerId, task, tag, childTag)
             is TimerAction.Finish -> finish(expectedVersion = action.version, expectedId = action.id, requireFocus = true)
             is TimerAction.Resume -> resumeFocus(System.currentTimeMillis(), action.version, action.id)
         }
@@ -161,28 +215,30 @@ internal class Store(context: Context, name: String = "lyushi.sqlite") : SQLiteO
         }
         return record
     }
-    fun edit(id: String?, ledgerId: String, task: String, started: Long, ended: Long, expectedVersion: String? = null, tag: String? = null) = transaction {
+    fun edit(id: String?, ledgerId: String, task: String, started: Long, ended: Long, expectedVersion: String? = null, tag: String? = null, childTag: String = "") = transaction {
         idle(); liveLedger(ledgerId)
         val record = if (id == null) JSONObject().put("id", UUID.randomUUID().toString()).put("deleted", false).put("revision", 1)
             else checkNotNull(find("record", id)) { "记录不存在" }.also { check(!it.getBoolean("deleted") && it.getString("ledgerId") == ledgerId) }
         check(expectedVersion.isNullOrEmpty() || record.optString("version") == expectedVersion) { "记录已被另一设备更新，请保留输入并重新打开修改" }
         // 空参数表示旧调用保留标签；空字符串表示用户明确选择“无标签”。
         if (tag != null) {
-            check(tag.isEmpty() || record.optString("tag") == tag || entities("tag").any { it.getString("name") == tag }) { "标签已被删除，请重新选择" }
-            if (tag.isEmpty()) record.remove("tag") else record.put("tag", tag)
+            val selection = TaskTag(tag,childTag)
+            check(canUseTag(selection, record)) { "标签已被删除，请重新选择" }
+            selection.write(record)
         }
         check(!record.has("segments") || (record.getLong("started") == started && record.getLong("ended") == ended)) { "请在分段明细中修改起止时间" }
         record.put("ledgerId", ledgerId).put("task", task.trim()).put("started", started).put("ended", ended)
         validateRecord(record); save("record", record)
     }
     /** 关闭原专注区间并创建一层分心；整个切换仅写一个事务和一个记录版本。 */
-    fun distract(task: String, tag: String, now: Long, expectedVersion: String) = transaction {
+    fun distract(task: String, tag: String, now: Long, expectedVersion: String, childTag: String = "") = transaction {
         val record = checkNotNull(active()); check(!isDistracted(record)) { "请先返回原任务" }
         check(record.optString("version") == expectedVersion) { "任务已由其他设备更新，请核对后重试" }
-        check(tag.isEmpty() || entities("tag").any { it.getString("name") == tag }) { "标签已被删除，请重新选择" }
+        val selection = TaskTag(tag,childTag)
+        check(canUseTag(selection)) { "标签已被删除，请重新选择" }
         val parts = taskSegments(record); parts.last().put("ended", now)
         val next = JSONObject().put("kind", "distraction").put("task", task.trim().ifEmpty { "分心" }).put("started", now).put("ended", JSONObject.NULL)
-        if (tag.isNotEmpty()) next.put("tag", tag)
+        selection.write(next)
         record.put("segments", JSONArray(parts + next)); validateTransition(record); save("record", record)
     }
     /** 同一时间点结束分心并恢复原任务，版本检查阻止重复恢复和过期按钮操作。 */
@@ -198,7 +254,7 @@ internal class Store(context: Context, name: String = "lyushi.sqlite") : SQLiteO
      * 编号与版本必须同时匹配，结束、阶段切换或远端修改后均拒绝旧表单。
      * 不读取当前时间，不改区间和账本；校验失败回滚实体与队列，无变化不产生版本。
      */
-    fun editActiveMetadata(id: String, expectedVersion: String, task: String, tag: String) = transaction {
+    fun editActiveMetadata(id: String, expectedVersion: String, task: String, tag: String, childTag: String = "") = transaction {
         val record = active()
         check(id.isNotEmpty() && expectedVersion.isNotEmpty() && record?.optString("id") == id && record.optString("version") == expectedVersion) {
             "任务状态已更新，输入已保留。请核对主页面，取消后重新打开修改"
@@ -206,8 +262,9 @@ internal class Store(context: Context, name: String = "lyushi.sqlite") : SQLiteO
         val before = canonical(record!!)
         val parts = taskSegments(record); val distracted = isDistracted(record)
         val target = if (distracted) parts.last() else record
-        check(tag.isEmpty() || target.optString("tag") == tag || entities("tag").any { it.getString("name") == tag }) { "标签已被删除，请重新选择；输入已保留" }
-        target.put("task", task.trim()); if (tag.isEmpty()) target.remove("tag") else target.put("tag", tag)
+        val selection = TaskTag(tag,childTag)
+        check(canUseTag(selection,target)) { "标签已被删除，请重新选择；输入已保留" }
+        target.put("task", task.trim()); selection.write(target)
         if (distracted) record.put("segments", JSONArray(parts))
         validateTransition(record)
         if (canonical(record) != before) save("record", record)
@@ -218,13 +275,15 @@ internal class Store(context: Context, name: String = "lyushi.sqlite") : SQLiteO
         validateRecord(record, true)
     }
     /** 结束后的区间可以独立修改时间；修改分心不会重写原任务名称。 */
-    fun editSegment(id: String, index: Int, task: String, tag: String, started: Long, ended: Long, expectedVersion: String) = transaction {
+    fun editSegment(id: String, index: Int, task: String, tag: String, started: Long, ended: Long, expectedVersion: String, childTag: String = "") = transaction {
         idle(); val record = checkNotNull(find("record", id)); check(!record.getBoolean("deleted") && !record.isNull("ended"))
         check(record.optString("version") == expectedVersion) { "记录已更新，请重新打开分段明细" }
         val parts = taskSegments(record); check(index in parts.indices); val part = parts[index]
         part.put("started", started).put("ended", ended)
         val target = if (part.getString("kind") == "distraction") part else record
-        target.put("task", task.trim()); if (tag.isEmpty()) target.remove("tag") else target.put("tag", tag)
+        val selection = TaskTag(tag,childTag)
+        check(canUseTag(selection,target)) { "标签已被删除，请重新选择" }
+        target.put("task", task.trim()); selection.write(target)
         if (parts.size > 1) record.put("segments", JSONArray(parts))
         record.put("started", parts.first().get("started")).put("ended", parts.last().get("ended"))
         validateRecord(record); save("record", record)
@@ -237,7 +296,7 @@ internal class Store(context: Context, name: String = "lyushi.sqlite") : SQLiteO
         var previousEnd = record.getLong("started")
         parts.forEachIndexed { i, part ->
             val distraction = i % 2 == 1
-            onlyFields(part, if (distraction) setOf("kind","started","ended","task","tag") else setOf("kind","started","ended"))
+            onlyFields(part, if (distraction) setOf("kind","started","ended","task","tag","childTag") else setOf("kind","started","ended"))
             check(part.getString("kind") == if (distraction) "distraction" else "focus") { "分心仅支持一层且必须与专注交替" }
             val entry = segmentRecord(record, i); validateRecord(entry, allowRunning && i == parts.lastIndex)
             check(entry.getLong("started") >= previousEnd && (i != 0 || entry.getLong("started") == record.getLong("started"))) { "分段时间重叠或顺序无效" }
@@ -252,7 +311,7 @@ internal class Store(context: Context, name: String = "lyushi.sqlite") : SQLiteO
     /** 状态栏只判断是否存在冲突，不在每秒刷新时读取全部存档。 */
     fun hasConflicts(): Boolean = readableDatabase.rawQuery("SELECT 1 FROM conflicts LIMIT 1",null).use { it.moveToFirst() }
     fun backup(): JSONObject {
-        idle(); return JSONObject().put("format", "lyushi.backup").put("formatVersion", 3).put("tags", JSONArray(entities("tag", true))).put("ledgers", JSONArray(entities("ledger", true)))
+        idle(); return JSONObject().put("format", "lyushi.backup").put("formatVersion", 4).put("tags", JSONArray(entities("tag", true))).put("ledgers", JSONArray(entities("ledger", true)))
             .put("records", JSONArray(entities("record", true))).put("conflicts", JSONArray(conflicts()))
     }
     /** 输入必须是整数 JSON 数值，不能用字符串、布尔或浮点时间冒充。 */
@@ -275,10 +334,21 @@ internal class Store(context: Context, name: String = "lyushi.sqlite") : SQLiteO
         validateEntity(entity); onlyFields(entity,setOf("id","name","deleted","revision","version"))
         check(entity.get("name") is String && entity.getString("name").isNotBlank() && entity.getString("name").length <= 200) { "账本名称无效" }
     }
+    internal fun validateTag(entity: JSONObject) {
+        validateEntity(entity); onlyFields(entity,setOf("id","name","deleted","revision","version","parentId","position"))
+        val name = entity.opt("name")
+        check(name is String && name.trimTagName().isNotEmpty() && name.length <= 200) { "标签名称无效" }
+        if (entity.has("parentId")) {
+            val parentId = entity.optString("parentId")
+            check(validIdentifier(entity.opt("parentId")) && !parentId.startsWith("sub-") && tagIdentity(name,parentId) == entity.getString("id")) { "备份二级标签的身份无效" }
+        }
+        check(!entity.has("position") || integer(entity,"position") in 1..9007199254740991L) { "备份标签顺序无效" }
+    }
     internal fun validateRecord(entity: JSONObject, allowRunning: Boolean = false) {
         validateEntity(entity)
-        onlyFields(entity,setOf("id","ledgerId","task","started","ended","deleted","revision","version","tag","segments"))
+        onlyFields(entity,setOf("id","ledgerId","task","started","ended","deleted","revision","version","tag","childTag","segments"))
         check(!entity.has("tag") || (entity.get("tag") is String && entity.getString("tag").isNotBlank() && entity.getString("tag").length <= 200)) { "任务标签无效" }
+        check(!entity.has("childTag") || (entity.has("tag") && entity.get("childTag") is String && entity.getString("childTag").trimTagName().isNotEmpty() && entity.getString("childTag").length <= 200)) { "任务二级标签无效" }
         check(entity.get("task") is String && entity.getString("task").isNotBlank() && entity.getString("task").length <= 10000) { "事项不能为空，且不能超过一万字" }
         check(validIdentifier(entity.opt("ledgerId"))) { "记录缺少有效账本编号" }
         val start = integer(entity, "started")
@@ -289,18 +359,19 @@ internal class Store(context: Context, name: String = "lyushi.sqlite") : SQLiteO
     }
     /** 整批校验与合并使用同一事务；冲突另存并参与备份，绝不以旧内容覆盖当前版本。 */
     fun importBackup(data: JSONObject): JSONObject = transaction {
-        idle(); check(data.getString("format") == "lyushi.backup" && (integer(data, "formatVersion") == 1L || (integer(data, "formatVersion") in 2L..3L && data.opt("tags") is JSONArray))) { "不支持的备份格式" }
+        idle(); val format = integer(data,"formatVersion")
+        check(data.getString("format") == "lyushi.backup" && (format == 1L || (format in 2L..4L && data.opt("tags") is JSONArray))) { "不支持的备份格式" }
         val ledgers = data.getJSONArray("ledgers").objects(); val records = data.getJSONArray("records").objects()
         val ledgerIds = mutableSetOf<String>(); val recordIds = mutableSetOf<String>()
         ledgers.forEach { validateLedger(it); check(ledgerIds.add(it.getString("id"))) { "重复账本编号" } }
         records.forEach { validateRecord(it); check(it.getString("ledgerId") in ledgerIds) { "记录缺少所属账本" }; check(recordIds.add(it.getString("id"))) { "重复记录编号" } }
         val tags = data.optJSONArray("tags")?.objects() ?: emptyList()
         val tagIds = mutableSetOf<String>()
-        tags.forEach { validateLedger(it); check(tagIds.add(it.getString("id"))) { "重复标签编号" } }
+        tags.forEach { validateTag(it); check(tagIds.add(it.getString("id"))) { "重复标签编号" } }
         var added = 0; var duplicate = 0; var conflictCount = 0
         fun preserve(kind: String, entity: JSONObject, archived: Boolean = false) {
             check(kind == "record" || kind == "ledger" || kind == "tag") { "冲突类型无效" }
-            if (kind == "record") validateRecord(entity, archived) else validateLedger(entity)
+            when (kind) { "record" -> validateRecord(entity,archived); "tag" -> validateTag(entity); else -> validateLedger(entity) }
             val wrapped = JSONObject().put("kind", kind).put("entity", entity).put("archived", true)
             val payload = canonical(wrapped)
             val hash = MessageDigest.getInstance("SHA-256").digest(payload.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
@@ -327,14 +398,14 @@ internal class Store(context: Context, name: String = "lyushi.sqlite") : SQLiteO
         if (ledgerId != null) liveLedger(ledgerId)
         fun quote(value: String): String { val safe = if (value.firstOrNull() in listOf('=', '+', '-', '@', '\t', '\r')) "'$value" else value; return "\"${safe.replace("\"", "\"\"")}\"" }
         return buildString {
-            append("\uFEFF账本,事项,开始（北京时间）,结束（北京时间）,时长（秒）,记录编号,标签,区间序号,区间类型\r\n")
+            append("\uFEFF账本,事项,开始（北京时间）,结束（北京时间）,时长（秒）,记录编号,标签,区间序号,区间类型,二级标签\r\n")
             entities("record").filter { ledgerId == null || it.getString("ledgerId") == ledgerId }.forEach { record ->
                 val ledger = checkNotNull(find("ledger", record.getString("ledgerId")))
                 // 每个区间单独导出，保留统一任务编号；不生成汇总行，避免表格求和重复计时。
                 if (!ledger.getBoolean("deleted")) taskSegments(record).forEachIndexed { index, part ->
                     val row = segmentRecord(record, index)
                     append(listOf(ledger.getString("name"), row.getString("task"), dateText(row.getLong("started"), true),
-                        dateText(row.getLong("ended"), true), java.lang.String.format(java.util.Locale.ROOT, "%.3f", (row.getLong("ended") - row.getLong("started")) / 1000.0), record.getString("id"), row.optString("tag"), (index+1).toString(), if (part.getString("kind") == "focus") "专注" else "分心").joinToString(",") { quote(it) } + "\r\n")
+                        dateText(row.getLong("ended"), true), java.lang.String.format(java.util.Locale.ROOT, "%.3f", (row.getLong("ended") - row.getLong("started")) / 1000.0), record.getString("id"), row.optString("tag"), (index+1).toString(), if (part.getString("kind") == "focus") "专注" else "分心", row.optString("childTag")).joinToString(",") { quote(it) } + "\r\n")
                 }
             }
         }

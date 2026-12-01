@@ -10,6 +10,7 @@
 #include <QSqlQuery>
 #include <QUuid>
 #include <QTimeZone>
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -57,12 +58,45 @@ void validateLedger(const QJsonObject &ledger)
     validateEntity(ledger); onlyFields(ledger, {"id", "name", "deleted", "revision", "version"});
     ensure(ledger["name"].isString() && !ledger["name"].toString().trimmed().isEmpty() && ledger["name"].toString().size() <= 200, QStringLiteral("备份账本名称无效"));
 }
+/** 一级编号与旧端一致，二级编号使用独立前缀和父编号字节长度编码。 */
+static QString tagIdentity(const QString &name, const QString &parentId)
+{
+    const auto parent = parentId.toUtf8();
+    const auto content = parent.isEmpty() ? name.toUtf8() : QByteArray::number(parent.size()) + ':' + parent + ':' + name.toUtf8();
+    const auto hash = QString::fromLatin1(QCryptographicHash::hash(content, QCryptographicHash::Sha256).toHex());
+    return parent.isEmpty() ? hash : QStringLiteral("sub-") + hash;
+}
+void validateTag(const QJsonObject &tag)
+{
+    validateEntity(tag);
+    onlyFields(tag, {"id", "name", "deleted", "revision", "version", "parentId", "position"});
+    const auto name = tag["name"].toString();
+    ensure(tag["name"].isString() && !name.trimmed().isEmpty() && name.size() <= 200, QStringLiteral("备份标签名称无效"));
+    if (tag.contains("parentId")) {
+        const auto parent = tag["parentId"].toString();
+        ensure(validIdentifier(tag["parentId"]) && !parent.startsWith("sub-") && tagIdentity(name, parent) == tag["id"].toString(),
+               QStringLiteral("备份二级标签的身份无效"));
+    }
+    if (tag.contains("position")) ensure(integer(tag["position"]) && tag["position"].toInteger() >= 1 && tag["position"].toInteger() <= 9007199254740991LL, QStringLiteral("备份标签顺序无效"));
+}
+void setTaskTag(QJsonObject &record, const QString &tag, const QString &childTag)
+{
+    if (tag.isEmpty()) record.remove("tag"); else record["tag"] = tag;
+    if (tag.isEmpty() || childTag.isEmpty()) record.remove("childTag"); else record["childTag"] = childTag;
+}
+QString displayTaskTag(const QJsonObject &record)
+{
+    const auto parent = record["tag"].toString(), child = record["childTag"].toString();
+    if (parent.isEmpty()) return QStringLiteral("无标签");
+    return child.isEmpty() ? parent : parent + QStringLiteral(" › ") + child;
+}
 void validateRecord(const QJsonObject &record, bool allowRunning)
 {
     validateEntity(record);
-    onlyFields(record, {"id", "ledgerId", "task", "started", "ended", "deleted", "revision", "version", "tag", "segments"});
+    onlyFields(record, {"id", "ledgerId", "task", "started", "ended", "deleted", "revision", "version", "tag", "childTag", "segments"});
     // 无标签的旧记录不添加空字段；已有快照必须是有界字符串。
     ensure(!record.contains("tag") || (record["tag"].isString() && !record["tag"].toString().trimmed().isEmpty() && record["tag"].toString().size() <= 200), QStringLiteral("任务标签无效"));
+    ensure(!record.contains("childTag") || (record.contains("tag") && record["childTag"].isString() && !record["childTag"].toString().trimmed().isEmpty() && record["childTag"].toString().size() <= 200), QStringLiteral("任务二级标签无效"));
     ensure(record["task"].isString() && !record["task"].toString().trimmed().isEmpty() && record["task"].toString().size() <= 10000,
            QStringLiteral("事项不能为空，且不能超过一万字"));
     ensure(validIdentifier(record["ledgerId"]), QStringLiteral("记录缺少有效账本编号"));
@@ -75,7 +109,7 @@ void validateRecord(const QJsonObject &record, bool allowRunning)
         qint64 previousEnd = record["started"].toInteger();
         for (int i = 0; i < parts.size(); ++i) {
             ensure(parts[i].isObject(), QStringLiteral("分段必须是对象")); const auto part = parts[i].toObject(); const bool distraction = i % 2 == 1;
-            onlyFields(part, distraction ? QStringList{"kind","started","ended","task","tag"} : QStringList{"kind","started","ended"});
+            onlyFields(part, distraction ? QStringList{"kind","started","ended","task","tag","childTag"} : QStringList{"kind","started","ended"});
             ensure(part["kind"] == (distraction ? "distraction" : "focus"), QStringLiteral("分心仅支持一层且必须与专注交替"));
             auto entry = segmentRecord(record, i); validateRecord(entry, allowRunning && i == parts.size()-1);
             ensure(entry["started"].toInteger() >= previousEnd && (i != 0 || entry["started"] == record["started"]), QStringLiteral("分段时间重叠或顺序无效"));
@@ -107,7 +141,10 @@ void Store::openDirectory(const QString &directory)
         "CREATE TABLE IF NOT EXISTS water_local(singleton INTEGER PRIMARY KEY CHECK(singleton=1),payload TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS sync_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS sync_awaiting(version TEXT PRIMARY KEY,kind TEXT NOT NULL,id TEXT NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS sync_heads(kind TEXT NOT NULL,id TEXT NOT NULL,version TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(kind,id,version))"}) {
+        "CREATE TABLE IF NOT EXISTS sync_heads(kind TEXT NOT NULL,id TEXT NOT NULL,version TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(kind,id,version))",
+        "CREATE TABLE IF NOT EXISTS startup_before(kind TEXT NOT NULL,id TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(kind,id))",
+        "CREATE TABLE IF NOT EXISTS startup_ops(operation TEXT PRIMARY KEY)",
+        "CREATE INDEX IF NOT EXISTS sync_active_heads ON sync_heads(id) WHERE kind='record' AND json_extract(payload,'$.deleted')=0 AND json_extract(payload,'$.ended') IS NULL"}) {
         ensure(query.exec(QString::fromUtf8(sql)), query.lastError().text());
     }
     // 旧版从未连接服务器：保留实体当前内容，将旧数值版本队列一次性转换为根操作。
@@ -156,7 +193,13 @@ QJsonArray Store::entities(const QString &kind, bool includeDeleted) const
 void Store::save(const QString &kind, QJsonObject entity)
 {
     const auto previous = find(kind, entity["id"].toString());
+    // 首次修改前的快照只在开屏核对期间留存，与实体及待发队列一起提交。
+    QSqlQuery snapshot(db); snapshot.prepare("INSERT OR IGNORE INTO startup_before(kind,id,payload) SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM sync_meta WHERE key='startupReview')");
+    snapshot.addBindValue(kind); snapshot.addBindValue(entity["id"].toString());
+    snapshot.addBindValue(QString::fromUtf8(QJsonDocument(previous).toJson(QJsonDocument::Compact))); execute(snapshot);
     const auto operation = identity();
+    snapshot.prepare("INSERT INTO startup_ops(operation) SELECT ? WHERE EXISTS(SELECT 1 FROM sync_meta WHERE key='startupReview')");
+    snapshot.addBindValue(operation); execute(snapshot);
     QJsonArray parents; if (!previous["version"].toString().isEmpty()) parents.append(previous["version"]);
     // 用户明确删除时覆盖所有已知分支；尚未知晓的离线新分支仍会保留为冲突。
     if (entity["deleted"].toBool()) {
@@ -209,34 +252,105 @@ void Store::deleteLedger(const QString &id, const QString &expectedVersion)
         ledger["deleted"] = true; save("ledger", ledger); });
 }
 /** 同名标签使用跨平台一致的 UTF-8 SHA-256 编号；已删除标签可明确重新添加。 */
-QString Store::addTag(const QString &name)
+QString Store::addTag(const QString &name, const QString &parentId)
 {
     const auto text = name.trimmed();
     transaction([&] { idle(); ensure(!text.isEmpty() && text.size() <= 200, QStringLiteral("请输入不超过 200 字的标签"));
-        const auto id = QString::fromLatin1(QCryptographicHash::hash(text.toUtf8(), QCryptographicHash::Sha256).toHex());
+        if (!parentId.isEmpty()) {
+            const auto parent = find("tag", parentId);
+            ensure(!parent.isEmpty() && !parent["deleted"].toBool() && !parent.contains("parentId") && !parentId.startsWith("sub-"), QStringLiteral("请选择仍存在的一级标签"));
+        }
+        const auto id = tagIdentity(text, parentId);
         auto tag = find("tag", id);
         if (!tag.isEmpty() && !tag["deleted"].toBool()) return;
-        save("tag", {{"id", id}, {"name", text}, {"deleted", false}, {"revision", 1}});
+        tag = {{"id", id}, {"name", text}, {"deleted", false}, {"revision", 1}};
+        if (!parentId.isEmpty()) tag["parentId"] = parentId;
+        save("tag", tag);
     }); return text;
 }
 /** 只删除标签候选项及所有同名导入版本，不修改记录中已经保存的标签文字。 */
 void Store::deleteTag(const QString &name)
 {
     transaction([&] { idle(); bool found = false;
-        for (const auto &value : entities("tag")) { auto tag = value.toObject(); if (tag["name"].toString() == name) { tag["deleted"] = true; save("tag", tag); found = true; } }
+        for (auto tag : tagsIn()) if (tag["name"].toString() == name) {
+            for (auto child : tagsIn(tag["id"].toString())) { child["deleted"] = true; save("tag", child); }
+            tag["deleted"] = true; save("tag", tag); found = true;
+        }
         ensure(found, QStringLiteral("标签已被删除，请重新选择"));
     });
 }
-void Store::start(const QString &ledgerId, const QString &task, const QString &tag)
+/** 有位置的标签在前，已升级但未排序的一级标签继续按名称显示。 */
+QList<QJsonObject> Store::tagsIn(const QString &parentId) const
+{
+    QList<QJsonObject> result;
+    for (const auto &value : entities("tag")) {
+        const auto tag = value.toObject();
+        if (tag["parentId"].toString() == parentId) result.append(tag);
+    }
+    auto position = [](const QJsonObject &tag) { return tag["position"].toInteger(9007199254740992LL); };
+    std::sort(result.begin(), result.end(), [&](const auto &a, const auto &b) {
+        if (position(a) != position(b)) return position(a) < position(b);
+        const auto first = a["name"].toString(), second = b["name"].toString();
+        return first == second ? a["id"].toString() < b["id"].toString() : first < second;
+    });
+    return result;
+}
+/** 删除管理列表中选定的版本，并在同一事务清除一级候选下已知的二级候选。 */
+void Store::deleteTagById(const QString &id, const QString &expectedVersion)
+{
+    transaction([&] {
+        idle(); auto tag = find("tag", id);
+        ensure(!tag.isEmpty() && !tag["deleted"].toBool() && tag["version"].toString() == expectedVersion, QStringLiteral("标签已变化，请重新打开管理列表"));
+        if (!tag.contains("parentId")) for (auto child : tagsIn(id)) { child["deleted"] = true; save("tag", child); }
+        tag["deleted"] = true; save("tag", tag);
+    });
+}
+/** 排序事务核对整组成员及其版本，过期拖动不覆盖其他设备新增、删除或排序的结果。 */
+void Store::reorderTags(const QString &parentId, const QList<QJsonObject> &ordered)
+{
+    transaction([&] {
+        idle(); const auto current = tagsIn(parentId);
+        QMap<QString, QJsonObject> remaining;
+        for (const auto &tag : current) remaining.insert(tag["id"].toString(), tag);
+        ensure(ordered.size() == current.size(), QStringLiteral("本组标签已变化，请重新打开管理列表"));
+        if (!parentId.isEmpty()) {
+            const auto parent = find("tag", parentId);
+            ensure(!parent.isEmpty() && !parent["deleted"].toBool() && !parent.contains("parentId"), QStringLiteral("一级标签已变化，请重新打开管理列表"));
+        }
+        bool changed = false;
+        QList<QJsonObject> reordered;
+        for (int i = 0; i < ordered.size(); ++i) {
+            const auto tag = remaining.take(ordered[i]["id"].toString());
+            ensure(!tag.isEmpty() && tag["version"] == ordered[i]["version"], QStringLiteral("本组标签已变化，请重新打开管理列表"));
+            reordered.append(tag);
+            changed = changed || current[i]["id"] != tag["id"];
+        }
+        if (!changed) return;
+        for (int i = 0; i < reordered.size(); ++i) {
+            auto tag = reordered[i];
+            if (tag["position"].toInteger() != i + 1) { tag["position"] = i + 1; save("tag", tag); }
+        }
+    });
+}
+bool Store::canUseTag(const QString &tag, const QString &childTag, const QJsonObject &original) const
+{
+    if (tag.isEmpty()) return childTag.isEmpty();
+    if (original["tag"].toString() == tag && original["childTag"].toString() == childTag) return true;
+    for (const auto &root : tagsIn()) if (root["name"].toString() == tag) {
+        if (childTag.isEmpty()) return true;
+        for (const auto &child : tagsIn(root["id"].toString())) if (child["name"].toString() == childTag) return true;
+    }
+    return false;
+}
+void Store::start(const QString &ledgerId, const QString &task, const QString &tag, const QString &childTag)
 {
     transaction([&] { idle(); const auto ledger = find("ledger", ledgerId);
         ensure(!ledger.isEmpty() && !ledger["deleted"].toBool(), QStringLiteral("请先选择账本"));
         ensure(!task.trimmed().isEmpty() && task.size() <= 10000, QStringLiteral("请输入不超过一万字的事项"));
-        bool validTag = tag.isEmpty(); for (const auto &value : entities("tag")) if (value.toObject()["name"].toString() == tag) validTag = true;
-        ensure(validTag, QStringLiteral("标签已被删除，请重新选择"));
+        ensure(canUseTag(tag, childTag), QStringLiteral("标签已被删除，请重新选择"));
         QJsonObject record{{"id", identity()}, {"ledgerId", ledgerId}, {"task", task.trimmed()},
              {"started", QDateTime::currentMSecsSinceEpoch()}, {"ended", QJsonValue::Null}, {"deleted", false}, {"revision", 1}};
-        if (!tag.isEmpty()) record["tag"] = tag;
+        setTaskTag(record, tag, childTag);
         save("record", record); });
 }
 void Store::finish(qint64 ended, const QString &expectedVersion)
@@ -246,7 +360,7 @@ void Store::finish(qint64 ended, const QString &expectedVersion)
         if (record.contains("segments")) { auto parts = taskSegments(record); auto last = parts.last().toObject(); last["ended"] = ended; parts[parts.size()-1] = last; record["segments"] = parts; }
         record["ended"] = ended; validateRecord(record); save("record", record); });
 }
-void Store::editRecord(const QString &id, const QString &ledgerId, const QString &task, qint64 started, qint64 ended, const QString &expectedVersion, const QString &tag)
+void Store::editRecord(const QString &id, const QString &ledgerId, const QString &task, qint64 started, qint64 ended, const QString &expectedVersion, const QString &tag, const QString &childTag)
 {
     transaction([&] { idle(); liveLedger(ledgerId);
         auto record = id.isEmpty() ? QJsonObject{{"id", identity()}, {"revision", 1}, {"deleted", false}} : find("record", id);
@@ -256,10 +370,8 @@ void Store::editRecord(const QString &id, const QString &ledgerId, const QString
         record["ledgerId"] = ledgerId; record["task"] = task.trimmed(); record["started"] = started; record["ended"] = ended;
         // 未传入标签参数的旧调用保留原快照；显式清空才移除标签字段。
         if (!tag.isNull()) {
-            bool valid = tag.isEmpty() || record["tag"].toString() == tag;
-            for (const auto &value : entities("tag")) if (value.toObject()["name"].toString() == tag) valid = true;
-            ensure(valid, QStringLiteral("标签已被删除，请重新选择"));
-            if (tag.isEmpty()) record.remove("tag"); else record["tag"] = tag;
+            ensure(canUseTag(tag, childTag, record), QStringLiteral("标签已被删除，请重新选择"));
+            setTaskTag(record, tag, childTag);
         }
         validateRecord(record); save("record", record); });
 }
@@ -272,7 +384,7 @@ QJsonObject Store::backup() const
 {
     idle(); QJsonArray pending;
     for (const auto &value : conflicts()) pending.append(value);
-    return {{"format", "lyushi.backup"}, {"formatVersion", 3}, {"tags", entities("tag", true)}, {"ledgers", entities("ledger", true)},
+    return {{"format", "lyushi.backup"}, {"formatVersion", 4}, {"tags", entities("tag", true)}, {"ledgers", entities("ledger", true)},
         {"records", entities("record", true)}, {"conflicts", pending}};
 }
 QJsonArray Store::conflicts() const
@@ -286,7 +398,8 @@ QJsonArray Store::conflicts() const
  */
 QJsonObject Store::importBackup(const QJsonObject &data)
 {
-    ensure(data["format"].toString() == "lyushi.backup" && (data["formatVersion"].toInt() == 1 || ((data["formatVersion"].toInt() == 2 || data["formatVersion"].toInt() == 3) && data["tags"].isArray()))
+    const int format = data["formatVersion"].toInt();
+    ensure(data["format"].toString() == "lyushi.backup" && (format == 1 || (format >= 2 && format <= 4 && data["tags"].isArray()))
            && data["ledgers"].isArray() && data["records"].isArray() && data["conflicts"].isArray(), QStringLiteral("不支持的备份格式"));
     int added = 0, duplicate = 0, conflictCount = 0;
     transaction([&] {
@@ -301,11 +414,11 @@ QJsonObject Store::importBackup(const QJsonObject &data)
             ensure(!seen.contains(entity["id"].toString()), QStringLiteral("备份有重复记录编号")); seen.insert(entity["id"].toString());
         }
         QSet<QString> tagIds;
-        for (const auto &value : data["tags"].toArray()) { const auto entity = value.toObject(); validateLedger(entity);
+        for (const auto &value : data["tags"].toArray()) { const auto entity = value.toObject(); validateTag(entity);
             ensure(!tagIds.contains(entity["id"].toString()), QStringLiteral("备份有重复标签编号")); tagIds.insert(entity["id"].toString()); }
         auto preserve = [&](const QString &kind, const QJsonObject &entity, bool archived = false) {
             ensure(kind == "record" || kind == "ledger" || kind == "tag", QStringLiteral("冲突类型无效"));
-            if (kind == "record") validateRecord(entity, archived); else validateLedger(entity);
+            if (kind == "record") validateRecord(entity, archived); else if (kind == "tag") validateTag(entity); else validateLedger(entity);
             QJsonObject wrapped{{"kind", kind}, {"entity", entity}, {"archived", true}};
             const auto payload = QJsonDocument(wrapped).toJson(QJsonDocument::Compact);
             const auto hash = QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex();
@@ -337,7 +450,7 @@ QString Store::csv(const QString &ledgerId) const
     if (!ledgerId.isEmpty()) liveLedger(ledgerId);
     auto quote = [](QString text) { if (!text.isEmpty() && QString("=+-@\t\r").contains(text.front())) text.prepend('\''); text.replace("\"", "\"\""); return "\"" + text + "\""; };
     auto date = [](qint64 ms) { return QDateTime::fromMSecsSinceEpoch(ms, QTimeZone::UTC).toOffsetFromUtc(28800).toString("yyyy-MM-dd HH:mm:ss.zzz"); };
-    QString result = QString::fromUtf8("\xEF\xBB\xBF") + QStringLiteral("账本,事项,开始（北京时间）,结束（北京时间）,时长（秒）,记录编号,标签,区间序号,区间类型\r\n");
+    QString result = QString::fromUtf8("\xEF\xBB\xBF") + QStringLiteral("账本,事项,开始（北京时间）,结束（北京时间）,时长（秒）,记录编号,标签,区间序号,区间类型,二级标签\r\n");
     for (const auto &value : entities("record")) {
         const auto record = value.toObject(); if (!ledgerId.isEmpty() && record["ledgerId"].toString() != ledgerId) continue;
         const auto ledger = find("ledger", record["ledgerId"].toString()); if (ledger["deleted"].toBool()) continue;
@@ -345,7 +458,7 @@ QString Store::csv(const QString &ledgerId) const
         const auto parts = taskSegments(record);
         for (int i=0; i<parts.size(); ++i) { const auto row = segmentRecord(record,i);
             result += QStringList{quote(ledger["name"].toString()), quote(row["task"].toString()), quote(date(row["started"].toInteger())),
-                quote(date(row["ended"].toInteger())), quote(QString::number((row["ended"].toInteger() - row["started"].toInteger()) / 1000.0, 'f', 3)), quote(record["id"].toString()), quote(row["tag"].toString()), quote(QString::number(i+1)), quote(parts[i].toObject()["kind"] == "focus" ? QStringLiteral("专注") : QStringLiteral("分心"))}.join(',') + "\r\n";
+                quote(date(row["ended"].toInteger())), quote(QString::number((row["ended"].toInteger() - row["started"].toInteger()) / 1000.0, 'f', 3)), quote(record["id"].toString()), quote(row["tag"].toString()), quote(QString::number(i+1)), quote(parts[i].toObject()["kind"] == "focus" ? QStringLiteral("专注") : QStringLiteral("分心")), quote(row["childTag"].toString())}.join(',') + "\r\n";
         }
     }
     return result;

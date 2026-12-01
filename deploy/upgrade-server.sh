@@ -9,7 +9,8 @@ python3 - <<'PY'
 import json
 from urllib.request import urlopen
 with urlopen('http://127.0.0.1:8093/health',timeout=10) as response:
-    assert json.load(response)['protocol']==4, 'Use the explicit single-user migration procedure for older protocols.'
+    # 既可从协议 4 的旧多用户服务升级，也可重装当前协议 5。两者均保留原库。
+    assert json.load(response)['protocol'] in (4,5), 'Use the explicit single-user migration procedure for older protocols.'
 PY
 stamp="multiuser-update-$(date -u +%Y%m%dT%H%M%S)-$$"
 binary_backup="/opt/lyushi/lyushi-server.$stamp.previous"
@@ -72,8 +73,8 @@ with tempfile.TemporaryDirectory(prefix='lyushi-upgrade-check-') as temporary:
             old.close();current.close()
 with urlopen('http://127.0.0.1:8093/health',timeout=10) as response:
     health=json.load(response)
-assert health['protocol']==4 and health['minimumClient']=='0.6.0' and health['waterProtocol']==1
-print(json.dumps({'passed':True,'protocol':4,'waterProtocol':1,'allAccountDatabasesVerified':True,'identitiesAndDevicesPreserved':True}))
+assert health['protocol']==5 and health['minimumClient']=='2.0.0' and health['waterProtocol']==1
+print(json.dumps({'passed':True,'protocol':5,'waterProtocol':1,'allAccountDatabasesVerified':True,'identitiesAndDevicesPreserved':True}))
 PY
 trap - ERR
 systemctl is-active lyushi

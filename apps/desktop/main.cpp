@@ -16,6 +16,9 @@
 #include <QUuid>
 #include <QPointer>
 #include <QCryptographicHash>
+#include <QDropEvent>
+#include <QDesktopServices>
+#include <QScopedValueRollback>
 #include <algorithm>
 
 /** 固定北京时间；时长独立按总小时数显示，超过一天也不会回绕。 */
@@ -60,29 +63,145 @@ static void applyTheme()
 }
 
 static void activeEditorSelfTest(Store &store);
+/** 只在鼠标或触控放下并实际完成内部移动后通知管理表单保存。 */
+class TagDragList : public QListWidget {
+public:
+    std::function<void()> reordered;
+protected:
+    void dropEvent(QDropEvent *event) override {
+        const auto order = [this] {
+            QStringList ids;
+            for (int i = 0; i < count(); ++i) ids.append(item(i)->data(Qt::UserRole).toMap().value("id").toString());
+            return ids;
+        };
+        const auto before = order();
+        QListWidget::dropEvent(event);
+        // 以真实行顺序为准，等 Qt 结束拖放再重建列表，以免移除本次拖动仍引用的行。
+        if (before != order()) QTimer::singleShot(0,this,[this] { if (reordered) reordered(); });
+    }
+};
 class Window : public QWidget {
     friend void activeEditorSelfTest(Store &store);
     Store &store;
     SyncClient sync;
     QComboBox *ledgers, *tags;
-    QPushButton *addTagButton, *deleteTagButton, *editActiveButton;
+    QPushButton *manageTagsButton, *editActiveButton;
     QLineEdit *task;
     QLabel *clock, *elapsed, *status;
     QPushButton *action, *details, *add, *distractionButton, *finishAllButton;
     QLabel *focusHint;
     QString selected;
     QString actionRecordAtPress, actionVersionAtPress;
+    QUrl openConflictPage;
+    QString conflictProfile;
+    bool displayingStartupReview = false;
 
-    /** 下拉项保存原始名称，历史已删除标签仅在编辑原记录时作为快照显示。 */
-    void fillTags(QComboBox *choice, const QString &selectedTag)
+    /** 默认 Caddy 前缀映射到独立后台。通用代理可在同步前缀自身提供内嵌后台。 */
+    QUrl conflictPage() const
+    {
+        QUrl url(accountServer(accountProfile())); auto path = url.path();
+        while (path.endsWith('/')) path.chop(1);
+        if (path.endsWith("/lyushi-api")) { path.chop(11); path += "/lyushi"; }
+        url.setPath(path + "/"); url.setFragment("conflicts");
+        return url;
+    }
+
+    /** 弹窗由用户选择处理路径。网页选项先确认本机操作上传成功再打开后台。 */
+    void showStartupReview()
+    {
+        if (!sync.reviewPending() || displayingStartupReview) return;
+        QScopedValueRollback<bool> guard(displayingStartupReview,true);
+        const auto pending = store.startupConflicts();
+        if (pending.isEmpty()) { sync.finishStartupReview(pending,false); return; }
+        QStringList names;
+        for (qsizetype i = 0; i < qMin<qsizetype>(pending.size(),8); ++i) names.append(pending[i].toObject()["name"].toString().left(120));
+        if (pending.size() > names.size()) names.append(QStringLiteral("另有 %1 项").arg(pending.size()-names.size()));
+        QMessageBox dialog(this); dialog.setWindowTitle(QStringLiteral("首同步冲突")); dialog.setTextFormat(Qt::PlainText);
+        dialog.setText(QStringLiteral("以下本机操作与服务器状态冲突：\n%1").arg(names.join('\n')));
+        dialog.setInformativeText(QStringLiteral("网页核对会先保留并上传本机操作。舍弃只移除这批尚未发出的冲突操作。"));
+        auto *web = dialog.addButton(QStringLiteral("保留并在网页处理"),QMessageBox::AcceptRole);
+        auto *discard = dialog.addButton(QStringLiteral("舍弃冲突操作"),QMessageBox::DestructiveRole);
+        dialog.addButton(QStringLiteral("稍后"),QMessageBox::RejectRole); dialog.exec();
+        if (dialog.clickedButton() == web) {
+            const auto url = conflictPage();
+            sync.finishStartupReview(pending,false); openConflictPage = url; conflictProfile = accountProfile();
+        } else if (dialog.clickedButton() == discard) {
+            sync.finishStartupReview(pending,true);
+        }
+    }
+
+    /** 一级项沿用原始字符串，二级项保存两个独立值，名称中可正常包含分隔符。 */
+    static QVariant tagValue(const QString &primary, const QString &child)
+    { return child.isEmpty() ? QVariant(primary) : QVariant(QStringList{primary, child}); }
+    static QString selectedPrimary(const QComboBox *choice)
+    { const auto list = choice->currentData().toStringList(); return list.isEmpty() ? choice->currentData().toString() : list.first(); }
+    static QString selectedChild(const QComboBox *choice)
+    { const auto list = choice->currentData().toStringList(); return list.size() == 2 ? list.last() : QString{}; }
+    void fillTags(QComboBox *choice, const QString &selectedTag, const QString &childTag = {})
     {
         QSignalBlocker blocker(choice); choice->clear(); choice->addItem(QStringLiteral("无标签"), QStringLiteral(""));
-        QStringList names;
-        for (const auto &value : store.entities("tag")) names.append(value.toObject()["name"].toString());
-        names.removeDuplicates(); names.sort();
-        for (const auto &name : names) choice->addItem(name, name);
-        if (!selectedTag.isEmpty() && !names.contains(selectedTag)) choice->addItem(selectedTag + QStringLiteral("（已删除）"), selectedTag);
-        choice->setCurrentIndex(qMax(0, choice->findData(selectedTag)));
+        for (const auto &root : store.tagsIn()) {
+            const auto name = root["name"].toString();
+            if (choice->findData(name) == -1) choice->addItem(name, name);
+            for (const auto &child : store.tagsIn(root["id"].toString())) {
+                const auto entry = child["name"].toString(); const auto key = tagValue(name, entry);
+                if (choice->findData(key) == -1) choice->addItem(QStringLiteral("　%1 › %2").arg(name, entry), key);
+            }
+        }
+        const auto target = tagValue(selectedTag, childTag);
+        if (!selectedTag.isEmpty() && choice->findData(target) == -1)
+            choice->addItem(displayTaskTag({{"tag",selectedTag},{"childTag",childTag}}) + QStringLiteral("（已删除）"), target);
+        choice->setCurrentIndex(qMax(0, choice->findData(target)));
+    }
+    /** 管理表单只显示当前级，一次拖动作为同级列表更新，不改变父子关系。 */
+    void manageTags()
+    {
+        QDialog dialog(this); dialog.setWindowTitle(QStringLiteral("管理标签")); dialog.resize(440, 380);
+        QVBoxLayout form(&dialog); auto *help = new QLabel(QStringLiteral("按住标签后拖动，同级内保存顺序。")); form.addWidget(help);
+        QComboBox groups; form.addWidget(&groups);
+        TagDragList list; list.setDragDropMode(QAbstractItemView::InternalMove); list.setDefaultDropAction(Qt::MoveAction); form.addWidget(&list);
+        auto drawList = [&] {
+            list.clear();
+            for (const auto &tag : store.tagsIn(groups.currentData().toString())) {
+                auto *item = new QListWidgetItem(tag["name"].toString(), &list);
+                item->setData(Qt::UserRole, tag.toVariantMap());
+                item->setFlags(item->flags() & ~Qt::ItemIsDropEnabled);
+            }
+        };
+        auto rebuild = [&] {
+            const auto current = groups.currentData();
+            QSignalBlocker blocker(&groups); groups.clear(); groups.addItem(QStringLiteral("一级标签"), QStringLiteral(""));
+            for (const auto &root : store.tagsIn()) groups.addItem(root["name"].toString() + QStringLiteral("的二级标签"), root["id"].toString());
+            groups.setCurrentIndex(qMax(0, groups.findData(current))); drawList();
+        };
+        connect(&groups,&QComboBox::currentIndexChanged,&dialog,[&] { drawList(); });
+        list.reordered = [&] {
+            safely(&dialog,[&] {
+                QList<QJsonObject> ordered;
+                for (int i = 0; i < list.count(); ++i) ordered.append(QJsonObject::fromVariantMap(list.item(i)->data(Qt::UserRole).toMap()));
+                store.reorderTags(groups.currentData().toString(), ordered); reload(); sync.request();
+            });
+            rebuild();
+        };
+        QDialogButtonBox actions; form.addWidget(&actions);
+        const auto addTag = actions.addButton(QStringLiteral("新增"), QDialogButtonBox::ActionRole);
+        const auto deleteTag = actions.addButton(QStringLiteral("删除所选"), QDialogButtonBox::ActionRole);
+        actions.addButton(QStringLiteral("关闭"), QDialogButtonBox::RejectRole);
+        connect(&actions,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+        connect(addTag,&QPushButton::clicked,&dialog,[&] { safely(&dialog,[&] {
+            const auto parent = groups.currentData().toString(); bool accepted;
+            const auto name = QInputDialog::getText(&dialog, parent.isEmpty() ? QStringLiteral("新增一级标签") : QStringLiteral("新增二级标签"), QStringLiteral("标签名称（最多 200 字）"), QLineEdit::Normal, {}, &accepted);
+            if (accepted) { store.addTag(name, parent); rebuild(); reload(); sync.request(); }
+        }); });
+        connect(deleteTag,&QPushButton::clicked,&dialog,[&] { safely(&dialog,[&] {
+            auto *item = list.currentItem(); if (!item) return;
+            const auto tag = QJsonObject::fromVariantMap(item->data(Qt::UserRole).toMap());
+            const auto message = tag.contains("parentId") ? QStringLiteral("删除此二级标签？历史记录将保留名称。") : QStringLiteral("删除此一级标签及其下的二级候选？历史记录将保留名称。");
+            if (QMessageBox::question(&dialog,QStringLiteral("删除标签"),message) == QMessageBox::Yes) {
+                store.deleteTagById(tag["id"].toString(), tag["version"].toString()); rebuild(); reload(); sync.request();
+            }
+        }); });
+        rebuild(); dialog.exec();
     }
     /** 刷新时保留固定账本编号；同名账本不会因名字相同而混在一起。 */
     void reload()
@@ -96,10 +215,13 @@ class Window : public QWidget {
         int index = ledgers->findData(selected); if (index < 0) index = ledgers->count() ? 0 : -1;
         ledgers->setCurrentIndex(index); selected = ledgers->currentData().toString();
         QSettings().setValue("ledger", selected);
-        const auto tag = current.isEmpty() ? tags->currentData().toString() : (isDistracted(current) ? taskSegments(current).last().toObject()["tag"].toString() : current["tag"].toString());
+        const auto visible = isDistracted(current) ? taskSegments(current).last().toObject() : current;
+        const auto tag = current.isEmpty() ? selectedPrimary(tags) : visible["tag"].toString();
+        const auto childTag = current.isEmpty() ? selectedChild(tags) : visible["childTag"].toString();
         // 普通新任务不保留被另一设备删除的候选；进行中记录继续展示其历史快照。
-        bool live = tag.isEmpty(); for (const auto &value : store.entities("tag")) if (value.toObject()["name"].toString() == tag) live = true;
-        fillTags(tags, !current.isEmpty() || live ? tag : QStringLiteral("")); refresh();
+        if (!current.isEmpty() || store.canUseTag(tag,childTag)) fillTags(tags,tag,childTag);
+        else fillTags(tags,store.canUseTag(tag,{}) ? tag : QString{});
+        refresh();
     }
     /** 回调从开始时间重新计算；操作系统暂停回调不会累积丢秒。 */
     void refresh()
@@ -108,8 +230,7 @@ class Window : public QWidget {
         clock->setText(dateText(now) + QStringLiteral(" · 北京时间"));
         const auto current = store.active(); const bool running = !current.isEmpty();
         ledgers->setEnabled(!running); details->setEnabled(!running && !selected.isEmpty()); add->setEnabled(!running);
-        tags->setEnabled(!running); addTagButton->setEnabled(!running);
-        deleteTagButton->setEnabled(!running && !tags->currentData().toString().isEmpty());
+        tags->setEnabled(!running); manageTagsButton->setEnabled(!running);
         task->setEnabled(!running); action->setEnabled(running || !selected.isEmpty());
         editActiveButton->setVisible(running);
         const bool distracted = isDistracted(current);
@@ -133,7 +254,7 @@ class Window : public QWidget {
         QDialog dialog(this); dialog.setObjectName("activeMetadataEditor"); dialog.setProperty("activeMetadataDraft", true);
         dialog.setWindowTitle(isDistracted(current) ? QStringLiteral("修改当前分心") : QStringLiteral("修改当前事项"));
         QFormLayout form(&dialog); QPlainTextEdit text(display["task"].toString()); text.setObjectName("activeTaskDraft"); text.setMinimumWidth(330);
-        QComboBox choice; fillTags(&choice, display["tag"].toString()); choice.setObjectName("activeTagDraft");
+        QComboBox choice; fillTags(&choice, display["tag"].toString(), display["childTag"].toString()); choice.setObjectName("activeTagDraft");
         QLabel hint(isDistracted(current) ? QStringLiteral("仅修改当前分心，原任务和先前分心保持原样。计时继续。") : QStringLiteral("名称与标签应用于本次任务的全部专注区间。计时继续。")); hint.setWordWrap(true);
         form.addRow(&hint); form.addRow(QStringLiteral("事项"), &text); form.addRow(QStringLiteral("标签"), &choice);
         QDialogButtonBox buttons; auto *save = buttons.addButton(QStringLiteral("保存"), QDialogButtonBox::AcceptRole);
@@ -145,7 +266,7 @@ class Window : public QWidget {
         QTimer monitor; connect(&monitor, &QTimer::timeout, &dialog, checkState); monitor.start(250);
         connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
         connect(&buttons, &QDialogButtonBox::accepted, &dialog, [&] { safely(&dialog, [&] {
-            store.editActiveMetadata(current["id"].toString(), current["version"].toString(), text.toPlainText(), choice.currentData().toString()); dialog.accept();
+            store.editActiveMetadata(current["id"].toString(), current["version"].toString(), text.toPlainText(), selectedPrimary(&choice), selectedChild(&choice)); dialog.accept();
         }); });
         if (dialog.exec() == QDialog::Accepted) { reload(); sync.request(); }
     }
@@ -155,7 +276,7 @@ class Window : public QWidget {
         QDialog dialog(owner); dialog.setWindowTitle(record.isEmpty() ? QStringLiteral("补记") : QStringLiteral("修改记录"));
         const auto display = segment < 0 ? record : segmentRecord(record, segment);
         QFormLayout layout(&dialog); QPlainTextEdit text(display["task"].toString()); text.setMinimumWidth(330);
-        QComboBox tagChoice; fillTags(&tagChoice, display["tag"].toString());
+        QComboBox tagChoice; fillTags(&tagChoice, display["tag"].toString(), display["childTag"].toString());
         layout.addRow(QStringLiteral("标签"), &tagChoice);
         QDateTimeEdit begin, end;
         for (auto *input : {&begin, &end}) { input->setTimeZone(beijing()); input->setDisplayFormat("yyyy-MM-dd HH:mm:ss.zzz"); input->setCalendarPopup(true); }
@@ -167,9 +288,9 @@ class Window : public QWidget {
         QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel); layout.addRow(&buttons);
         connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
         connect(&buttons, &QDialogButtonBox::accepted, &dialog, [&] { safely(&dialog, [&] {
-            if (segment >= 0) store.editSegment(record["id"].toString(), segment, text.toPlainText(), tagChoice.currentData().toString(), begin.dateTime().toMSecsSinceEpoch(), end.dateTime().toMSecsSinceEpoch(), record["version"].toString());
+            if (segment >= 0) store.editSegment(record["id"].toString(), segment, text.toPlainText(), selectedPrimary(&tagChoice), begin.dateTime().toMSecsSinceEpoch(), end.dateTime().toMSecsSinceEpoch(), record["version"].toString(), selectedChild(&tagChoice));
             // 表单使用所属明细的账本编号；同步刷新后的主窗口选项不能作为写入目标。
-            else store.editRecord(record["id"].toString(), ledgerId, text.toPlainText(), begin.dateTime().toMSecsSinceEpoch(), end.dateTime().toMSecsSinceEpoch(), record["version"].toString(), tagChoice.currentData().toString()); dialog.accept(); }); });
+            else store.editRecord(record["id"].toString(), ledgerId, text.toPlainText(), begin.dateTime().toMSecsSinceEpoch(), end.dateTime().toMSecsSinceEpoch(), record["version"].toString(), selectedPrimary(&tagChoice), selectedChild(&tagChoice)); dialog.accept(); }); });
         dialog.exec();
     }
     /** 展开主任务的时间区间，不额外插入汇总行参与时长统计。 */
@@ -183,7 +304,7 @@ class Window : public QWidget {
         auto fill = [&] { for (const auto &entry : store.entities("record")) if (entry.toObject()["id"].toString() == id) current = entry.toObject();
             table.setRowCount(taskSegments(current).size());
             for (int i=0; i<table.rowCount(); ++i) { const auto part = segmentRecord(current,i);
-                const QStringList values{taskSegments(current)[i].toObject()["kind"] == "focus" ? QStringLiteral("专注") : QStringLiteral("分心"),part["task"].toString(),dateText(part["started"].toInteger()),dateText(part["ended"].toInteger()),durationText(part["ended"].toInteger()-part["started"].toInteger()),part["tag"].toString()};
+                const QStringList values{taskSegments(current)[i].toObject()["kind"] == "focus" ? QStringLiteral("专注") : QStringLiteral("分心"),part["task"].toString(),dateText(part["started"].toInteger()),dateText(part["ended"].toInteger()),durationText(part["ended"].toInteger()-part["started"].toInteger()),displayTaskTag(part)};
                 for (int c=0;c<values.size();++c) table.setItem(i,c,new QTableWidgetItem(values[c]));
             } table.resizeColumnsToContents(); };
         QPushButton modify(QStringLiteral("修改所选区间")); layout.addWidget(&modify);
@@ -202,11 +323,11 @@ class Window : public QWidget {
             const auto content = entry.toObject(), entity = content["entity"].toObject();
             lines << QStringLiteral("版本 %1%2").arg(++count).arg(entity["deleted"].toBool() ? QStringLiteral(" · 删除状态，原内容仍保留") : QString{});
             if ((content["kind"].toString() == "ledger" || content["kind"].toString() == "tag")) lines << QStringLiteral("名称：%1").arg(entity["name"].toString());
-            else lines << entity["task"].toString() << QStringLiteral("标签：%1").arg(entity["tag"].toString()) << QStringLiteral("账本：%1").arg(names.value(entity["ledgerId"].toString(), QStringLiteral("已删除或未知账本")))
+            else lines << entity["task"].toString() << QStringLiteral("标签：%1").arg(displayTaskTag(entity)) << QStringLiteral("账本：%1").arg(names.value(entity["ledgerId"].toString(), QStringLiteral("已删除或未知账本")))
                 << QStringLiteral("开始：%1").arg(dateText(entity["started"].toInteger())) << (entity["ended"].isNull() ? QStringLiteral("结束：此版本尚未结束（存档）") : QStringLiteral("结束：%1").arg(dateText(entity["ended"].toInteger())));
             // 冲突分支完整展示其区间，不将不同分支的时长合并到当前任务。
             if (entity.contains("segments")) for (int i=0; i<taskSegments(entity).size(); ++i) { const auto part = segmentRecord(entity,i);
-                lines << QStringLiteral("%1 · %2 · %3 → %4 · 标签：%5").arg(taskSegments(entity)[i].toObject()["kind"] == "focus" ? QStringLiteral("专注") : QStringLiteral("分心"),part["task"].toString(),dateText(part["started"].toInteger()),part["ended"].isNull() ? QStringLiteral("尚未结束（存档）") : dateText(part["ended"].toInteger()),part["tag"].toString()); }
+                lines << QStringLiteral("%1 · %2 · %3 → %4 · 标签：%5").arg(taskSegments(entity)[i].toObject()["kind"] == "focus" ? QStringLiteral("专注") : QStringLiteral("分心"),part["task"].toString(),dateText(part["started"].toInteger()),part["ended"].isNull() ? QStringLiteral("尚未结束（存档）") : dateText(part["ended"].toInteger()),displayTaskTag(part)); }
             lines << "";
         }
         QPlainTextEdit text; text.setReadOnly(true); text.setPlainText(lines.isEmpty() ? QStringLiteral("没有保留的冲突。") : lines.join('\n')); layout.addWidget(&text);
@@ -255,7 +376,7 @@ class Window : public QWidget {
             std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) { return a["started"].toInteger() > b["started"].toInteger(); });
             table.setRowCount(sorted.size()); int row = 0;
             for (const auto &record : sorted) { records.append(record);
-                const QStringList columns{record["task"].toString(), dateText(record["started"].toInteger()), dateText(record["ended"].toInteger()), durationText(focusDuration(record, record["ended"].toInteger())), record["tag"].toString()};
+                const QStringList columns{record["task"].toString(), dateText(record["started"].toInteger()), dateText(record["ended"].toInteger()), durationText(focusDuration(record, record["ended"].toInteger())), displayTaskTag(record)};
                 for (int c = 0; c < columns.size(); ++c) table.setItem(row, c, new QTableWidgetItem(columns[c])); ++row; }
         };
         auto chosen = [&] { ensure(table.currentRow() >= 0, QStringLiteral("请先选择一条记录")); return records.at(table.currentRow()).toObject(); };
@@ -307,22 +428,12 @@ public:
         task = new QLineEdit; task->setPlaceholderText(QStringLiteral("现在正在做什么？")); task->setMaxLength(10000); task->setMinimumHeight(40); taskRow->addWidget(task, 1);
         editActiveButton = new QPushButton(QStringLiteral("修改")); editActiveButton->setObjectName("editActiveMetadata"); taskRow->addWidget(editActiveButton); layout->addLayout(taskRow);
         connect(editActiveButton, &QPushButton::clicked, this, [this] { safely(this, [this] { editActive(); }); });
-        // 标签选择紧邻事项，右侧删除针对当前标签，新增后立即进入候选列表。
+        // 标签选择紧邻事项，管理入口集中处理两级的新增、删除和排序。
         auto *tagRow = new QHBoxLayout; tagRow->addWidget(new QLabel(QStringLiteral("标签")));
         tags = new QComboBox; tags->setObjectName("taskTag"); tagRow->addWidget(tags, 1);
-        deleteTagButton = new QPushButton(QStringLiteral("删除标签")); tagRow->addWidget(deleteTagButton);
-        addTagButton = new QPushButton(QStringLiteral("新增标签")); tagRow->addWidget(addTagButton); layout->addLayout(tagRow);
+        manageTagsButton = new QPushButton(QStringLiteral("管理标签")); tagRow->addWidget(manageTagsButton); layout->addLayout(tagRow);
         connect(tags, &QComboBox::currentIndexChanged, this, [this] { refresh(); });
-        connect(addTagButton, &QPushButton::clicked, this, [this] { safely(this, [this] {
-            bool ok; const auto name = QInputDialog::getText(this, QStringLiteral("新增标签"), QStringLiteral("标签名称（最多 200 字）"), QLineEdit::Normal, {}, &ok);
-            if (ok) { const auto added = store.addTag(name); reload(); tags->setCurrentIndex(tags->findData(added)); sync.request(); }
-        }); });
-        connect(deleteTagButton, &QPushButton::clicked, this, [this] { safely(this, [this] {
-            const auto name = tags->currentData().toString(); if (name.isEmpty()) return;
-            if (QMessageBox::question(this, QStringLiteral("删除标签"), QStringLiteral("删除标签“%1”？历史任务保留原标签。删除会同步到其他设备。").arg(name)) == QMessageBox::Yes) {
-                store.deleteTag(name); tags->setCurrentIndex(0); reload(); sync.request();
-            }
-        }); });
+        connect(manageTagsButton, &QPushButton::clicked, this, [this] { safely(this, [this] { manageTags(); }); });
         elapsed = new QLabel; elapsed->setStyleSheet("font-size:40px"); elapsed->setAlignment(Qt::AlignCenter); layout->addWidget(elapsed);
         action = new QPushButton; action->setMinimumHeight(48); layout->addWidget(action);
         focusHint = new QLabel; focusHint->setWordWrap(true); layout->addWidget(focusHint);
@@ -335,7 +446,7 @@ public:
             form.addRow(QStringLiteral("分心事项"),&name); form.addRow(QStringLiteral("标签"),&choice);
             QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel); form.addRow(&buttons);
             connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
-            connect(&buttons,&QDialogButtonBox::accepted,&dialog,[&] { safely(&dialog,[&] { store.distract(name.text(),choice.currentData().toString(),QDateTime::currentMSecsSinceEpoch(),current["version"].toString()); dialog.accept(); }); });
+            connect(&buttons,&QDialogButtonBox::accepted,&dialog,[&] { safely(&dialog,[&] { store.distract(name.text(),selectedPrimary(&choice),QDateTime::currentMSecsSinceEpoch(),current["version"].toString(),selectedChild(&choice)); dialog.accept(); }); });
             if (dialog.exec()==QDialog::Accepted) { reload(); sync.request(); }
         }); });
         connect(finishAllButton,&QPushButton::clicked,this,[this] { safely(this,[this] {
@@ -351,11 +462,11 @@ public:
         connect(action, &QPushButton::pressed, this, [this] { actionRecordAtPress = store.active()["id"].toString(); actionVersionAtPress = store.active()["version"].toString(); });
         connect(action, &QPushButton::clicked, this, [&] { safely(this, [&] {
             ensure(actionRecordAtPress == store.active()["id"].toString(), QStringLiteral("计时状态已由其他设备改变，请核对页面后再操作"));
-            if (store.active().isEmpty()) store.start(selected, task->text(), tags->currentData().toString()); else if (isDistracted(store.active())) store.resumeFocus(QDateTime::currentMSecsSinceEpoch(),actionVersionAtPress); else { store.finish(QDateTime::currentMSecsSinceEpoch(),actionVersionAtPress); task->clear(); } reload(); sync.request();
+            if (store.active().isEmpty()) store.start(selected, task->text(), selectedPrimary(tags), selectedChild(tags)); else if (isDistracted(store.active())) store.resumeFocus(QDateTime::currentMSecsSinceEpoch(),actionVersionAtPress); else { store.finish(QDateTime::currentMSecsSinceEpoch(),actionVersionAtPress); task->clear(); } reload(); sync.request();
         }); });
         connect(details, &QPushButton::clicked, this, [&] { safely(this, [&] { showDetails(); }); });
         connect(settingsButton, &QPushButton::clicked, this, [&] { settings(); });
-        connect(syncButton, &QPushButton::clicked, this, [&] { sync.request(); });
+        connect(syncButton, &QPushButton::clicked, this, [&] { safely(this,[&] { if (sync.reviewPending()) showStartupReview(); else sync.request(); }); });
         auto *conflictButton = new QPushButton(QStringLiteral("查看保留的冲突版本")); layout->addWidget(conflictButton);
         connect(conflictButton, &QPushButton::clicked, this, [&] { safely(this, [&] { showConflicts(this); }); });
         connect(importButton, &QPushButton::clicked, this, [&] { safely(this, [&] { fileAction(this, 0); reload(); }); });
@@ -366,7 +477,23 @@ public:
             if (changed) { if (!store.active().isEmpty()) closeManagementDialogs(this); reload(); }
             refresh(); if (reconnected) QMessageBox::information(this, QStringLiteral("已重新连接"), QStringLiteral("已重新连接服务器，双方内容均已保留。发现的冲突可在主页面查看。"));
         };
-        if (configureNetwork) QTimer::singleShot(0, this, [this] { try { sync.configure(accountServer(accountProfile()), Vault::read(accountProfile())); }
+        if (configureNetwork) {
+            // 在窗口可交互前确定检查点，随后安排认证和拉取，不等待网络结果。
+            if (!accountServer(accountProfile()).isEmpty()) store.beginStartupReview();
+            sync.startupReview = [this](const QJsonArray &) { QTimer::singleShot(0,this,[this] { safely(this,[this] { showStartupReview(); }); }); };
+            sync.startupOffline = [this] { QTimer::singleShot(0,this,[this] {
+                QMessageBox dialog(this); dialog.setWindowTitle(QStringLiteral("暂未连上服务器"));
+                dialog.setText(QStringLiteral("首同步未完成，本机操作已保留。重新连接后仍会先核对服务器状态。"));
+                dialog.addButton(QStringLiteral("继续离线记录"),QMessageBox::AcceptRole); dialog.exec();
+            }); };
+            sync.settled = [this](bool success) {
+                if (!success || openConflictPage.isEmpty()) return;
+                const auto url = openConflictPage; openConflictPage = QUrl{};
+                if (accountProfile() != conflictProfile) return;
+                if (!QDesktopServices::openUrl(url)) QMessageBox::information(this,QStringLiteral("打开网页核对"),url.toString());
+            };
+        }
+        if (configureNetwork) QTimer::singleShot(0, this, [this] { try { sync.configure(accountServer(accountProfile()), Vault::read(accountProfile())); refresh(); }
             catch (const std::exception &error) { sync.status = QString::fromUtf8(error.what()); refresh(); } });
     }
 };
@@ -408,10 +535,12 @@ static void activeEditorSelfTest(Store &store)
 
 /** 自检使用调用者指定的隔离目录，覆盖跨进程恢复、账本隔离、删除传播数据与导入回滚。 */
 void focusSelfTest(const QString &directory);
+void startupAndTagsSelfTest(const QString &directory);
 void activeMetadataSelfTest(const QString &directory);
 static void selfTest(Store &store, const QString &directory)
 {
     focusSelfTest(directory);
+    startupAndTagsSelfTest(directory);
     activeMetadataSelfTest(directory);
     // 模拟提交确认期间原账本被重命名或删除，过期操作不能改变另一账本及其待上传记录。
     {
@@ -527,7 +656,7 @@ int main(int argc, char **argv)
         const auto directory = args.value(2, accountDirectory(accountProfile()));
         QDir().mkpath(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)); QLockFile lock(mode.isEmpty() ? QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)+"/application.lock" : QDir(directory).filePath("instance.lock")); QDir().mkpath(directory);
         ensure(lock.tryLock(0), QStringLiteral("此数据目录已由另一个柳时进程打开")); Store store(directory);
-        if (mode == "--self-test") { selfTest(store, directory); puts("PASS: ledgers, active lock, import validation/rollback/conflicts, tombstones, CSV, bounded batches"); return 0; }
+        if (mode == "--self-test") { selfTest(store, directory); puts("PASS: startup review, tag hierarchy and order, ledgers, active lock, backup, tombstones, CSV, bounded batches"); return 0; }
         if (mode == "--water-self-test") { waterSelfTest(store,args.value(3)); puts("PASS: water controls, timer isolation, validation, undo and backup"); return 0; }
         if (mode == "--active-editor-test") {
             // 窗口自检的账本选择也隔离到测试目录，避免改变日常 QSettings。
@@ -564,9 +693,9 @@ int main(int argc, char **argv)
             if (action == "edit") store.editRecord(command["id"].toString(), command["ledgerId"].toString(), command["task"].toString(), command["started"].toInteger(), command["ended"].toInteger());
             else if (action == "edit-active") store.editActiveMetadata(command["id"].toString(), command["expectedVersion"].toString(), command["task"].toString(), command["tag"].toString());
             else if (action == "delete") store.deleteRecord(command["id"].toString());
-            else if (action == "add-tag") store.addTag(command["name"].toString());
+            else if (action == "add-tag") store.addTag(command["name"].toString(),command["parentId"].toString());
             else if (action == "delete-tag") store.deleteTag(command["name"].toString());
-            else if (action == "tag-record") store.editRecord(command["id"].toString(), command["ledgerId"].toString(), command["task"].toString(), command["started"].toInteger(), command["ended"].toInteger(), {}, command["tag"].toString());
+            else if (action == "tag-record") store.editRecord(command["id"].toString(), command["ledgerId"].toString(), command["task"].toString(), command["started"].toInteger(), command["ended"].toInteger(), {}, command["tag"].toString(),command["childTag"].toString());
             else if (action == "delete-ledger") store.deleteLedger(command["id"].toString());
             // 验收入口仍调用正式存储接口，版本与时间校验不会在测试模式中绕过。
             else if (action == "distract") store.distract(command["task"].toString(), command["tag"].toString(), command["now"].toInteger(QDateTime::currentMSecsSinceEpoch()), store.active()["version"].toString());
