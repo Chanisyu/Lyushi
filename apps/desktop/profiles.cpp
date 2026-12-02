@@ -1,6 +1,7 @@
 #include "profiles.h"
 #include "syncclient.h"
 #include "vault.h"
+#include "desktop-session.h"
 #include <QtWidgets>
 #include <QCryptographicHash>
 #include <QJsonDocument>
@@ -28,6 +29,8 @@ QJsonObject identifyAccount(const QString &address,const QString &key){
 bool showAccountSettings(QWidget *owner,Store &store,SyncClient &sync){
  QDialog dialog(owner);dialog.setWindowTitle(QStringLiteral("设置"));QFormLayout form(&dialog);form.addRow(QStringLiteral("版本"),new QLabel(QCoreApplication::applicationVersion()));form.addRow(QStringLiteral("语言"),new QLabel(QStringLiteral("简体中文")));
  QComboBox theme;theme.addItems({QStringLiteral("跟随系统"),QStringLiteral("白天"),QStringLiteral("黑夜")});theme.setCurrentIndex(QSettings().value("theme",0).toInt());form.addRow(QStringLiteral("主题"),&theme);
+ QCheckBox autostart(QStringLiteral("登录桌面后打开柳时"));autostart.setChecked(startsAtLogin());
+ form.addRow(QStringLiteral("开机自启"),&autostart);
  QComboBox profiles;profiles.addItem(QStringLiteral("单机数据"),"local");auto saved=QSettings().value("accountProfiles").toStringList();for(const auto &id:saved)profiles.addItem(QSettings().value("accounts/"+id+"/name",id.left(12)).toString(),id);profiles.setCurrentIndex(qMax(0,profiles.findData(accountProfile())));form.addRow(QStringLiteral("已保存账户"),&profiles);
  QPushButton switchButton(QStringLiteral("切换至所选数据空间"));form.addRow(&switchButton);
  QLineEdit server(accountServer(accountProfile())),key;server.setPlaceholderText("https://");key.setEchoMode(QLineEdit::Password);key.setPlaceholderText(QStringLiteral("填写后台生成的设备密钥"));form.addRow(QStringLiteral("服务器地址"),&server);form.addRow(QStringLiteral("设备密钥"),&key);
@@ -51,5 +54,12 @@ bool showAccountSettings(QWidget *owner,Store &store,SyncClient &sync){
   }catch(...){sync.configure(accountServer(accountProfile()),Vault::read(accountProfile()));throw;}
   QSettings settings;settings.setValue("accounts/"+id+"/server",address);settings.setValue("accounts/"+id+"/name",info["displayName"].toString()+" · "+info["username"].toString());if(!saved.contains(id))saved.append(id);settings.setValue("accountProfiles",saved);settings.setValue("accountProfile",id);settings.sync();ensure(settings.status()==QSettings::NoError,QStringLiteral("账户设置保存失败"));sync.configure(address,secret);changed=true;dialog.accept();
  });});
- QDialogButtonBox buttons(QDialogButtonBox::Save|QDialogButtonBox::Close);form.addRow(&buttons);QObject::connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);QObject::connect(&buttons,&QDialogButtonBox::accepted,&dialog,[&]{QSettings settings;settings.setValue("theme",theme.currentIndex());settings.sync();changed=true;dialog.accept();});dialog.exec();return changed;
+ QDialogButtonBox buttons(QDialogButtonBox::Save|QDialogButtonBox::Close);form.addRow(&buttons);QObject::connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+ QObject::connect(&buttons,&QDialogButtonBox::accepted,&dialog,[&]{safely([&] {
+  // 仅在用户保存设置时变更登录项；重新保存可更新解压目录迁移后的程序路径。
+  if (autostart.isChecked() || startsAtLogin()) setStartsAtLogin(autostart.isChecked());
+  QSettings settings;settings.setValue("theme",theme.currentIndex());settings.sync();
+  ensure(settings.status()==QSettings::NoError,QStringLiteral("外观设置保存失败"));
+  changed=true;dialog.accept();
+ });});dialog.exec();return changed;
 }

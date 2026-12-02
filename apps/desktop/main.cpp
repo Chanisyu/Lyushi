@@ -8,6 +8,7 @@
 #include "profiles.h"
 #include "ui-language.h"
 #include "waterui.h"
+#include "desktop-session.h"
 #include <QtWidgets>
 #include <QJsonDocument>
 #include <QSaveFile>
@@ -654,8 +655,16 @@ int main(int argc, char **argv)
             Store target(accountDirectory(id));target.bindAccount(info["userId"].toString(),info["serverId"].toString());Vault::write(secret,id);QSettings settings;auto known=settings.value("accountProfiles").toStringList();if(!known.contains(id))known.append(id);settings.setValue("accountProfiles",known);settings.setValue("accounts/"+id+"/server",url);settings.setValue("accounts/"+id+"/name",info["displayName"].toString()+" · "+info["username"].toString());settings.setValue("accountProfile",id);return 0;
         }
         const auto directory = args.value(2, accountDirectory(accountProfile()));
-        QDir().mkpath(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)); QLockFile lock(mode.isEmpty() ? QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)+"/application.lock" : QDir(directory).filePath("instance.lock")); QDir().mkpath(directory);
-        ensure(lock.tryLock(0), QStringLiteral("此数据目录已由另一个柳时进程打开")); Store store(directory);
+        const auto applicationData = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+        const auto socketName = activationSocketName(applicationData);
+        QDir().mkpath(applicationData); QDir().mkpath(directory);
+        QLockFile lock(mode.isEmpty() ? applicationData+"/application.lock" : QDir(directory).filePath("instance.lock"));
+        if (!lock.tryLock(0)) {
+            // 自启动和快捷方式使用同一入口。已有托盘实例时唤醒窗口，保持唯一的数据所有者。
+            if (mode.isEmpty() && activateDesktopInstance(socketName)) return 0;
+            ensure(false,QStringLiteral("此数据目录已由另一个柳时进程打开"));
+        }
+        Store store(directory);
         if (mode == "--self-test") { selfTest(store, directory); puts("PASS: startup review, tag hierarchy and order, ledgers, active lock, backup, tombstones, CSV, bounded batches"); return 0; }
         if (mode == "--water-self-test") { waterSelfTest(store,args.value(3)); puts("PASS: water controls, timer isolation, validation, undo and backup"); return 0; }
         if (mode == "--active-editor-test") {
@@ -720,7 +729,13 @@ int main(int argc, char **argv)
             QTimer::singleShot(0, [&] { try { sync.configure(args.value(3), QString::fromUtf8(file.readAll()).trimmed(), true); } catch (...) { app.exit(1); } });
             QTimer::singleShot(60000, [&] { app.exit(2); }); return app.exec();
         }
-        Window window(store); window.show();
+        Window window(store);
+        if (mode.isEmpty()) {
+            DesktopSession session(window,socketName);
+            window.show();
+            return app.exec();
+        }
+        window.show();
         if (mode == "--snapshot") QTimer::singleShot(700, [&] { app.exit(window.grab().save(args.value(3)) ? 0 : 1); });
         return app.exec();
     } catch (const std::exception &error) { fprintf(stderr, "%s\n", error.what()); return 1; }
