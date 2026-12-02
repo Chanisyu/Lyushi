@@ -2,6 +2,7 @@ package dev.lyushi.app
 
 import android.Manifest
 import android.app.Activity
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -140,6 +141,11 @@ class TimerNotificationReceiver : BroadcastReceiver() {
             return
         }
         if (action!=TimerNotification.FINISH && action!=TimerNotification.RESUME) return
+        // Android 8 至 11 没有通知动作解锁标志，直接用设备锁状态保护账本写入。
+        if (context.getSystemService(KeyguardManager::class.java).isDeviceLocked) {
+            Toast.makeText(context,"请解锁后操作计时",Toast.LENGTH_SHORT).show()
+            return
+        }
         val clickedAt = System.currentTimeMillis()
         val pending = goAsync()
         worker.execute {
