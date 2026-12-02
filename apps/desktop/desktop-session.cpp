@@ -152,7 +152,8 @@ void DesktopSession::quit()
 
 bool DesktopSession::eventFilter(QObject *object,QEvent *event)
 {
-    if (object != &window || event->type() != QEvent::Close || leaving) return false;
+    // 系统注销或关机关闭的是整个会话，正常完成后仍由下次登录启动。
+    if (object != &window || event->type() != QEvent::Close || leaving || qApp->isSavingSession()) return false;
     // 只隐藏主窗口，账户库、同步计时器和进行中的记录继续由同一进程持有。
     static_cast<QCloseEvent *>(event)->ignore();
     if (QSystemTrayIcon::isSystemTrayAvailable()) window.hide();
