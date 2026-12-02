@@ -30,5 +30,5 @@ for ($attempt = 0; $attempt -lt 90; $attempt++) {
 if (-not $report) { throw '等待安卓检查报告超时，未写入成功结果' }
 [System.IO.File]::WriteAllText($reportPath,$text,[System.Text.UTF8Encoding]::new($false))
 # 调试构建只用于验收。正式安装包由独立的发布签名步骤生成。
-if (-not $report.passed -or $report.appVersion -ne '2.0.0' -or $report.versionCode -ne 12) { throw 'Android 当前源码的存储检查未通过' }
+if (-not $report.passed -or $report.appVersion -ne '2.1.0' -or $report.versionCode -ne 13) { throw 'Android 当前源码的存储检查未通过' }
 $report | ConvertTo-Json -Depth 4

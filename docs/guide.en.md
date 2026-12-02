@@ -8,6 +8,12 @@ Choose the package for your platform from the [latest stable release](https://gi
 
 Compare the package hash with `SHA256SUMS.txt` from the same release. On Windows run `Get-FileHash -Algorithm SHA256 -LiteralPath 'filename'`. On Ubuntu run `sha256sum -- 'filename'`.
 
+## Startup, system tray and timer notifications
+
+- **Windows and Ubuntu.** Enable **登录桌面后打开柳时** (Open Lyushi at sign-in) in Settings and save. Close the main window to leave Lyushi and synchronization in the system tray. Reopen the app or choose **打开柳时** (Open Lyushi) in the tray. Choose **退出柳时** (Quit Lyushi) in the tray to exit. If a tray is unavailable, the window minimizes and offers the Quit button after restoring.
+- **Android background sync.** Enable **开机后在后台同步** (Background sync after startup) in Settings. With a connected account, Android schedules sync after the first unlock and then at a 15-minute minimum interval when it permits background work. Xiaomi devices may require background autostart to be enabled in system settings.
+- **Android timer notifications.** Allow notifications to see the activity name and elapsed time in the notification shade and on the lock screen. Long names end in `...`. The action finishes a normal task or ends a distraction and resumes the original task. Unlock the device to use the action. Dismissing the card leaves the timer running.
+
 ## Migrate from an Android preview
 
 1. Finish the active task in the preview. Keep the app online in the foreground and confirm the latest entries in both the time ledger and water history in the web console. The two sync streams are independent.
@@ -75,7 +81,7 @@ Use the Linux amd64 server package with systemd and Caddy. The Go process serves
 
 ### Compatibility
 
-| Interface | 2.0.0 compatibility |
+| Interface | 2.1.0 compatibility |
 | --- | --- |
 | Clients | Android 8.0 or later, Windows 11 x64 and Ubuntu 26.04 LTS amd64. Android 17 was used for release testing |
 | Time ledger sync | Protocol 5. The server requires client 2.0.0. Version 1.0.0 uses protocol 4 |
