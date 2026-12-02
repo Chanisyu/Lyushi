@@ -63,6 +63,8 @@ class MainActivity : Activity() {
         else -> null
     }
     private val preferences by lazy { getSharedPreferences(uiTestSpace?.let { "$it-settings" } ?: "settings", Context.MODE_PRIVATE) }
+    private val isNormalLaunch: Boolean get() = !BuildConfig.DEBUG || !intent.hasExtra("test_action")
+    private var registeredForeground = false
     private var loadedProfile = "local"
     private var accountReloadQueued = false
     private fun reloadAccount() { if(!accountReloadQueued && !isDestroyed) { accountReloadQueued=true;recreate() } }
@@ -119,6 +121,8 @@ class MainActivity : Activity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // 从准备账户库起即保留同步权，旋转和回到前台均按同一生命周期登记。
+        enterSyncForeground()
         val theme = preferences.getInt("theme", 0)
         val dark = theme == 2 || (theme == 0 && resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES)
         setTheme(if (dark) android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar)
@@ -168,8 +172,26 @@ class MainActivity : Activity() {
         // 调试入口只使用另一份私有测试数据库，不清除或填充用户的正式记录。
         if (BuildConfig.DEBUG && intent.hasExtra("test_action")) safely { debugTest(intent.getStringExtra("test_action")!!) }
     }
-    override fun onStart() { super.onStart(); handler.post(refresh) }
-    override fun onStop() { handler.removeCallbacks(refresh); super.onStop() }
+    private fun enterSyncForeground() {
+        if (isNormalLaunch && !registeredForeground) {
+            BackgroundSync.openedScreen()
+            registeredForeground = true
+        }
+    }
+    override fun onStart() {
+        super.onStart()
+        enterSyncForeground()
+        if (isNormalLaunch) safely { BackgroundSync.schedule(this) }
+        handler.post(refresh)
+    }
+    override fun onStop() {
+        handler.removeCallbacks(refresh)
+        if (registeredForeground) {
+            BackgroundSync.closedScreen()
+            registeredForeground = false
+        }
+        super.onStop()
+    }
     override fun onSaveInstanceState(outState: Bundle) {
         ledgerFileRequest?.let { request ->
             outState.putInt("fileMode", request.mode)
@@ -662,6 +684,26 @@ class MainActivity : Activity() {
         screen = "settings"; page("设置"); root.addView(label("语言：简体中文")); root.addView(label("版本 ${BuildConfig.VERSION_NAME}",14f))
         root.addView(label("主题",14f)); val theme = Spinner(this).apply { adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,listOf("跟随系统","白天","黑夜"));setSelection(preferences.getInt("theme",0)) };root.addView(theme)
         root.addView(button("保存外观") { check(!busy) { "正在处理账户连接" };check(preferences.edit().putInt("theme",theme.selectedItemPosition).commit()) { "设置保存失败" };recreate() })
+        val background = CheckBox(this).apply {
+            text = "开机后在后台同步"
+            isChecked = preferences.getBoolean(BackgroundSync.SETTING,false)
+        }
+        root.addView(background)
+        root.addView(label("首次解锁后安排同步，之后由系统约每 15 分钟调度。小米手机可在系统设置中允许柳时后台自启动。",14f))
+        background.setOnClickListener {
+            safely {
+                val wasEnabled = preferences.getBoolean(BackgroundSync.SETTING,false)
+                check(preferences.edit().putBoolean(BackgroundSync.SETTING,background.isChecked).commit()) { "后台同步设置保存失败" }
+                try {
+                    if (isNormalLaunch) BackgroundSync.schedule(this,soon=background.isChecked)
+                } catch (error: Exception) {
+                    preferences.edit().putBoolean(BackgroundSync.SETTING,wasEnabled).apply()
+                    if (isNormalLaunch) runCatching { BackgroundSync.schedule(this) }
+                    throw error
+                }
+            }
+            background.isChecked = preferences.getBoolean(BackgroundSync.SETTING,false)
+        }
         val current = activeProfile(preferences)
         val ids = listOf("local") + (preferences.getStringSet("accountProfiles",emptySet()) ?: emptySet()).sorted()
         root.addView(label("已保存账户",14f));val profiles=Spinner(this).apply { adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,ids.map { if(it=="local") "单机数据" else preferences.getString("accounts.$it.name",it.take(12))!! });setSelection(ids.indexOf(current).coerceAtLeast(0)) };root.addView(profiles.also { locked.add(it) })

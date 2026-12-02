@@ -106,9 +106,12 @@ internal class SyncClient(
             try {
                 if (stopped) return@execute
                 // 两个端点都依赖同一账户身份。身份失败只处理本轮到期的业务，避免重复认证。
-                val account = runCatching { connection() }
-                if (ledgerDue && !stopped) syncLedger(account)
-                if (waterDue && !stopped) syncWater(account)
+                BackgroundSync.exclusive {
+                    if (stopped) return@exclusive
+                    val account = runCatching { connection() }
+                    if (ledgerDue && !stopped) syncLedger(account)
+                    if (waterDue && !stopped) syncWater(account)
+                }
             } finally {
                 inFlight.set(false)
             }
@@ -191,7 +194,7 @@ internal class SyncClient(
                 notify = waterStatus != "本机记录"
                 waterStatus = "本机记录"
             } else {
-                syncWaterBlocking(store, connection.address, connection.key, connection.serverId)
+                syncWaterBlocking(store, connection.address, connection.key, connection.serverId) { !stopped }
                 waterStatus = "饮水记录已同步"
             }
         } catch (error: Exception) {
@@ -206,10 +209,11 @@ internal class SyncClient(
 }
 
 /** 水位请求复用已验证的账户身份，最多定量分页，队列由收到的回执推进。 */
-internal fun syncWaterBlocking(store: Store,address: String,key: String,serverId: String) {
+internal fun syncWaterBlocking(store: Store,address: String,key: String,serverId: String,running: () -> Boolean = { true }) {
     val url = URL(address.trimEnd('/')+"/v1/water")
     check(url.protocol == "https" && url.userInfo == null && url.query == null && url.ref == null) { "饮水同步需要 HTTPS" }
     repeat(32) {
+        if (!running()) return
         val request = store.waterRequest(serverId)
         val connection = url.openConnection() as HttpsURLConnection
         try {

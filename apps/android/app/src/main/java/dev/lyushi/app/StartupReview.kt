@@ -106,8 +106,15 @@ private fun clearStartup(db: SQLiteDatabase) {
     db.execSQL("DELETE FROM startup_before")
 }
 
-internal fun Store.completeStartupReview(keepConflicts: Boolean): Boolean = transaction {
+internal fun Store.hasStartupReview(): Boolean = DatabaseUtils.longForQuery(
+    readableDatabase,"SELECT EXISTS(SELECT 1 FROM sync_meta WHERE key='startupReview')",null
+) != 0L
+
+/** 在同一写入事务检查当前任务是否仍获准，避免计划任务停用后清理前台待核对操作。 */
+internal fun Store.completeStartupReview(keepConflicts: Boolean, permitted: () -> Boolean = { true }): Boolean = transaction {
+    if (!permitted()) return@transaction false
     if (!keepConflicts && startupConflicts().length() != 0) return@transaction false
+    if (!permitted()) return@transaction false
     clearStartup(writableDatabase); true
 }
 
