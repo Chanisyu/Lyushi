@@ -371,7 +371,10 @@ class MainActivity : Activity() {
                 val label = chosenTag(tagSpinner)
                 store.applyTimerAction(intended, selected, task.text.toString(), label.primary, label.child)
                 showMain()
-                if (isNormalLaunch && intended==TimerAction.Start) TimerNotification.requestPermission(this,preferences)
+                // 计时按钮的构建作用域是控件，系统权限必须由所属 Activity 请求。
+                if (isNormalLaunch && intended==TimerAction.Start) {
+                    TimerNotification.requestPermission(this@MainActivity,preferences)
+                }
                 sync.request(true)
             } }
         }
