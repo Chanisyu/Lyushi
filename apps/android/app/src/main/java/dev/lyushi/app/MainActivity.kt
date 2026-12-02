@@ -197,7 +197,9 @@ class MainActivity : Activity() {
                 syncRefreshPending = true
                 refreshAfterBackground = false
             }
-            refreshTimerNotification(store.active())
+            val activeTimer = store.active()
+            refreshTimerNotification(activeTimer)
+            if (activeTimer != null) TimerNotification.requestPermission(this,preferences)
             BackgroundSync.schedule(this)
         }
         handler.post(refresh)
@@ -331,6 +333,8 @@ class MainActivity : Activity() {
         screen = "main"; page("柳时"); clock = label(""); root.addView(clock)
         root.addView(button("饮水记录") { showWater() })
         val current = store.active(); if (current != null) selected = current.getString("ledgerId")
+        // 系统负责逐秒更新通知时钟。只在页面状态或数据改变时重建卡片。
+        refreshTimerNotification(current)
         val ledgers = store.entities("ledger")
         if (ledgers.none { it.getString("id") == selected }) selected = ledgers.firstOrNull()?.getString("id") ?: ""
         ledgerSpinner = Spinner(this).apply {
@@ -621,7 +625,6 @@ class MainActivity : Activity() {
     private fun render() {
         val now = System.currentTimeMillis(); clock.text = dateText(now) + " · 北京时间"
         val current = store.active(); val running = current != null
-        refreshTimerNotification(current)
         locked.forEach { it.isEnabled = !running && !busy }; task.isEnabled = !running && !busy
         val displayed = TimerAction.displayed(current)
         action.displayed = displayed
