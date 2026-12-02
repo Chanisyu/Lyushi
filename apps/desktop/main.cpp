@@ -97,6 +97,15 @@ class Window : public QWidget {
     QString conflictProfile;
     bool displayingStartupReview = false;
 
+    /** 托盘期间冲突留在本地。恢复窗口后再显示需要用户选择的对话框。 */
+    void showEvent(QShowEvent *event) override
+    {
+        QWidget::showEvent(event);
+        QTimer::singleShot(0,this,[this] {
+            if (isVisible() && !isMinimized()) safely(this,[this] { showStartupReview(); });
+        });
+    }
+
     /** 默认 Caddy 前缀映射到独立后台。通用代理可在同步前缀自身提供内嵌后台。 */
     QUrl conflictPage() const
     {
@@ -476,13 +485,18 @@ public:
         // 收到另一设备的进行中状态后关闭管理窗口，立即执行记录期间的查看限制。
         sync.updated = [this](bool changed, bool reconnected) {
             if (changed) { if (!store.active().isEmpty()) closeManagementDialogs(this); reload(); }
-            refresh(); if (reconnected) QMessageBox::information(this, QStringLiteral("已重新连接"), QStringLiteral("已重新连接服务器，双方内容均已保留。发现的冲突可在主页面查看。"));
+            refresh();
+            if (reconnected && isVisible() && !isMinimized())
+                QMessageBox::information(this, QStringLiteral("已重新连接"), QStringLiteral("已重新连接服务器，双方内容均已保留。发现的冲突可在主页面查看。"));
         };
         if (configureNetwork) {
             // 在窗口可交互前确定检查点，随后安排认证和拉取，不等待网络结果。
             if (!accountServer(accountProfile()).isEmpty()) store.beginStartupReview();
-            sync.startupReview = [this](const QJsonArray &) { QTimer::singleShot(0,this,[this] { safely(this,[this] { showStartupReview(); }); }); };
+            sync.startupReview = [this](const QJsonArray &) { QTimer::singleShot(0,this,[this] {
+                if (isVisible() && !isMinimized()) safely(this,[this] { showStartupReview(); });
+            }); };
             sync.startupOffline = [this] { QTimer::singleShot(0,this,[this] {
+                if (!isVisible() || isMinimized()) return;
                 QMessageBox dialog(this); dialog.setWindowTitle(QStringLiteral("暂未连上服务器"));
                 dialog.setText(QStringLiteral("首同步未完成，本机操作已保留。重新连接后仍会先核对服务器状态。"));
                 dialog.addButton(QStringLiteral("继续离线记录"),QMessageBox::AcceptRole); dialog.exec();
@@ -498,6 +512,44 @@ public:
             catch (const std::exception &error) { sync.status = QString::fromUtf8(error.what()); refresh(); } });
     }
 };
+
+/** 隔离窗口验证关闭、重复打开和显式退出。独立名称不会唤醒日常实例。 */
+static int desktopSessionSelfTest(QApplication &app,Store &store,const QString &directory)
+{
+    const auto ledger = store.addLedger(QStringLiteral("托盘验收"));
+    store.start(ledger,QStringLiteral("保留计时"));
+    const auto original = store.active();
+    const auto address = activationSocketName(directory);
+    Window window(store,false);
+    DesktopSession session(window,address);
+    const bool trayAvailable = QSystemTrayIcon::isSystemTrayAvailable();
+    window.show();
+    QTimer::singleShot(0,&window,[&] {
+        window.close();
+        if ((trayAvailable ? window.isVisible() : !window.isMinimized()) || !activateDesktopInstance(address)) {
+            app.exit(1);
+            return;
+        }
+        QTimer::singleShot(150,&window,[&] {
+            if (!window.isVisible() || window.isMinimized() || store.active()!=original) {
+                app.exit(1);
+                return;
+            }
+            puts("PASS: main window close, single-instance activation and preserved timer");
+            if (trayAvailable) {
+                const auto *menu = window.findChild<QMenu *>();
+                if (menu && !menu->actions().isEmpty()) { menu->actions().last()->trigger(); return; }
+            } else {
+                for (auto *button : window.findChildren<QPushButton *>()) {
+                    if (button->text()==QStringLiteral("退出柳时")) { button->click(); return; }
+                }
+            }
+            app.exit(1);
+        });
+    });
+    QTimer::singleShot(5000,&app,[&] { app.exit(1); });
+    return app.exec();
+}
 
 /** 真实表单在离线隔离目录内验证保存、取消及远端更新后的草稿保留，不访问密钥。 */
 static void activeEditorSelfTest(Store &store)
@@ -665,6 +717,7 @@ int main(int argc, char **argv)
             ensure(false,QStringLiteral("此数据目录已由另一个柳时进程打开"));
         }
         Store store(directory);
+        if (mode == "--desktop-session-test") return desktopSessionSelfTest(app,store,directory);
         if (mode == "--self-test") { selfTest(store, directory); puts("PASS: startup review, tag hierarchy and order, ledgers, active lock, backup, tombstones, CSV, bounded batches"); return 0; }
         if (mode == "--water-self-test") { waterSelfTest(store,args.value(3)); puts("PASS: water controls, timer isolation, validation, undo and backup"); return 0; }
         if (mode == "--active-editor-test") {

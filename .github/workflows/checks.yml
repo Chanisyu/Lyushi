@@ -54,6 +54,6 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: |
           # 每项自检使用新目录。命令行入口将 Qt 设置和业务数据隔离到该目录。
-          for mode in --self-test --ui-lock-test --active-editor-test --water-self-test; do
+          for mode in --self-test --ui-lock-test --active-editor-test --water-self-test --desktop-session-test; do
             ./build/desktop-linux/lyushi "$mode" "$(mktemp -d)"
           done
