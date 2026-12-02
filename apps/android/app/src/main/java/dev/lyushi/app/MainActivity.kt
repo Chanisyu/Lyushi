@@ -64,7 +64,13 @@ class MainActivity : Activity() {
     }
     private val preferences by lazy { getSharedPreferences(uiTestSpace?.let { "$it-settings" } ?: "settings", Context.MODE_PRIVATE) }
     private val isNormalLaunch: Boolean get() = !BuildConfig.DEBUG || !intent.hasExtra("test_action")
+    private val updateFromNotification: () -> Unit = { safely {
+        syncRefreshPending = true
+        refreshSynchronizedView()
+        if (!busy) sync.request(true)
+    } }
     private var registeredForeground = false
+    private var refreshAfterBackground = false
     private var loadedProfile = "local"
     private var accountReloadQueued = false
     private fun reloadAccount() { if(!accountReloadQueued && !isDestroyed) { accountReloadQueued=true;recreate() } }
@@ -144,7 +150,10 @@ class MainActivity : Activity() {
         }
         sync = SyncClient(applicationContext, store, preferences, worker, handler, { if (!isDestroyed) safely { waterDialog?.refresh() } }) { changed, reconnected ->
             if (!isDestroyed) safely {
-                if (changed) syncRefreshPending = true
+                if (changed) {
+                    syncRefreshPending = true
+                    refreshTimerNotification(store.active())
+                }
                 refreshSynchronizedView()
                 if (reconnected) Toast.makeText(this, "已重新连接服务器，双方内容均已保留；冲突可在结束记录后查看。", Toast.LENGTH_LONG).show()
             }
@@ -181,7 +190,16 @@ class MainActivity : Activity() {
     override fun onStart() {
         super.onStart()
         enterSyncForeground()
-        if (isNormalLaunch) safely { BackgroundSync.schedule(this) }
+        if (isNormalLaunch) safely {
+            TimerNotification.onTimerAction = updateFromNotification
+            if (refreshAfterBackground) {
+                // 系统任务或通知操作可能在页面停止后更新了本机库。回来时同时刷新账本和按钮状态。
+                syncRefreshPending = true
+                refreshAfterBackground = false
+            }
+            refreshTimerNotification(store.active())
+            BackgroundSync.schedule(this)
+        }
         handler.post(refresh)
     }
     override fun onStop() {
@@ -189,8 +207,20 @@ class MainActivity : Activity() {
         if (registeredForeground) {
             BackgroundSync.closedScreen()
             registeredForeground = false
+            refreshAfterBackground = true
         }
+        if (TimerNotification.onTimerAction === updateFromNotification) TimerNotification.onTimerAction = null
         super.onStop()
+    }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        // 通知卡片的正文只打开计时页，保存动作使用绑定版本的独立按钮。
+        if (intent.action==TimerNotification.OPEN && !busy && screen!="main") showMain()
+    }
+    @Deprecated("Activity 的系统权限结果回调")
+    override fun onRequestPermissionsResult(requestCode: Int,permissions: Array<out String>,grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode,permissions,grantResults)
+        if (requestCode==TimerNotification.PERMISSION_REQUEST) safely { refreshTimerNotification(store.active()) }
     }
     override fun onSaveInstanceState(outState: Bundle) {
         ledgerFileRequest?.let { request ->
@@ -341,6 +371,7 @@ class MainActivity : Activity() {
                 val label = chosenTag(tagSpinner)
                 store.applyTimerAction(intended, selected, task.text.toString(), label.primary, label.child)
                 showMain()
+                if (isNormalLaunch && intended==TimerAction.Start) TimerNotification.requestPermission(this,preferences)
                 sync.request(true)
             } }
         }
@@ -587,6 +618,7 @@ class MainActivity : Activity() {
     private fun render() {
         val now = System.currentTimeMillis(); clock.text = dateText(now) + " · 北京时间"
         val current = store.active(); val running = current != null
+        refreshTimerNotification(current)
         locked.forEach { it.isEnabled = !running && !busy }; task.isEnabled = !running && !busy
         val displayed = TimerAction.displayed(current)
         action.displayed = displayed
@@ -603,6 +635,11 @@ class MainActivity : Activity() {
         status.text = if (busy) "正在处理文件…" else if (current != null && now < display!!.getLong("started")) "设备时间早于开始时间，请核对系统时间"
             else sync.status + if (store.hasConflicts()) " · 已保留冲突版本" else ""
         checkActiveDraft()
+    }
+    private fun refreshTimerNotification(current: JSONObject?) {
+        if (isNormalLaunch && loadedProfile==activeProfile(preferences)) {
+            TimerNotification.refresh(this,preferences,loadedProfile,current)
+        }
     }
     /** 账本名输入框不会预先执行更改，取消或空白校验失败均保留原数据。 */
     private fun promptName(title: String, initial: String, save: (String) -> Unit) {
@@ -704,6 +741,24 @@ class MainActivity : Activity() {
             }
             background.isChecked = preferences.getBoolean(BackgroundSync.SETTING,false)
         }
+        val timerNotification = CheckBox(this).apply {
+            text = "显示计时通知"
+            isChecked = preferences.getBoolean(TimerNotification.SETTING,true)
+        }
+        root.addView(timerNotification)
+        root.addView(label("通知栏和锁屏显示事项与计时时间。快捷操作需要先解锁。",14f))
+        timerNotification.setOnClickListener {
+            safely {
+                check(preferences.edit().putBoolean(TimerNotification.SETTING,timerNotification.isChecked).commit()) { "计时通知设置保存失败" }
+                refreshTimerNotification(store.active())
+                if (isNormalLaunch && timerNotification.isChecked) TimerNotification.requestPermission(this,preferences,explicit=true)
+            }
+            timerNotification.isChecked = preferences.getBoolean(TimerNotification.SETTING,true)
+        }
+        root.addView(button("系统通知设置") {
+            startActivity(Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,packageName))
+        })
         val current = activeProfile(preferences)
         val ids = listOf("local") + (preferences.getStringSet("accountProfiles",emptySet()) ?: emptySet()).sorted()
         root.addView(label("已保存账户",14f));val profiles=Spinner(this).apply { adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,ids.map { if(it=="local") "单机数据" else preferences.getString("accounts.$it.name",it.take(12))!! });setSelection(ids.indexOf(current).coerceAtLeast(0)) };root.addView(profiles.also { locked.add(it) })

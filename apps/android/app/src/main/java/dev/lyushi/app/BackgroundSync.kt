@@ -103,7 +103,10 @@ internal object BackgroundSync {
 /** 只在设备解锁并加载用户数据后安排短任务。重启不需要启动界面或常驻数据服务。 */
 class LyushiBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action==Intent.ACTION_BOOT_COMPLETED) runCatching { BackgroundSync.schedule(context,soon=true) }
+        if (intent.action!=Intent.ACTION_BOOT_COMPLETED) return
+        runCatching { BackgroundSync.schedule(context,soon=true) }
+        // 计时通知只读本机记录，因此无需开启后台联网也能在重启后恢复。
+        runCatching { TimerNotification.refreshStored(context) }
     }
 }
 
@@ -122,6 +125,7 @@ class BackgroundSyncService : JobService() {
             main.post {
                 if (jobs[parameters.jobId] === running) {
                     jobs.remove(parameters.jobId)
+                    runCatching { TimerNotification.refreshStored(applicationContext) }
                     jobFinished(parameters,retry)
                 }
             }
